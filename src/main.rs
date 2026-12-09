@@ -198,6 +198,80 @@ fn run_self_test(out_path: &str, app_dir: PathBuf) {
     let _ = fs::write(out_path, lines.join("\n"));
 }
 
+fn build_app_icon() -> egui::IconData {
+    let size = 64_u32;
+    let mut rgba = vec![0_u8; (size * size * 4) as usize];
+    let r_corner = 14.0_f32;
+    let half = 31.5_f32;
+
+    for y in 0..size {
+        for x in 0..size {
+            let dx = (x as f32 - half).abs() - (half - r_corner);
+            let dy = (y as f32 - half).abs() - (half - r_corner);
+            let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.min(0.0).max(dy.min(0.0)) - r_corner;
+            let idx = ((y * size + x) * 4) as usize;
+            if dist <= 0.5 {
+                let alpha = ((0.5 - dist).clamp(0.0, 1.0) * 255.0) as u8;
+                // Border accent in slightly brighter emerald
+                let (r, g, b) = if dist > -2.0 { (52_u8, 211_u8, 153_u8) } else { (16_u8, 185_u8, 129_u8) };
+                rgba[idx] = r;
+                rgba[idx + 1] = g;
+                rgba[idx + 2] = b;
+                rgba[idx + 3] = alpha;
+            }
+        }
+    }
+
+    // Draw crisp dark monogram "UB" on center 64x64 grid (each bitmap cell = 4x4 px)
+    let u_bm: [&str; 7] = [
+        "10001",
+        "10001",
+        "10001",
+        "10001",
+        "10001",
+        "10001",
+        "01110",
+    ];
+    let b_bm: [&str; 7] = [
+        "11110",
+        "10001",
+        "10001",
+        "11110",
+        "10001",
+        "10001",
+        "11110",
+    ];
+    let mut paint_glyph = |bm: &[&str], ox: usize, oy: usize| {
+        for (ry, row) in bm.iter().enumerate() {
+            for (rx, ch) in row.bytes().enumerate() {
+                if ch == b'1' {
+                    for py in 0..4 {
+                        for px in 0..4 {
+                            let gx = ox + rx * 4 + px;
+                            let gy = oy + ry * 4 + py;
+                            if gx < size as usize && gy < size as usize {
+                                let idx = (gy * size as usize + gx) * 4;
+                                rgba[idx] = 6;
+                                rgba[idx + 1] = 33;
+                                rgba[idx + 2] = 25;
+                                rgba[idx + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    paint_glyph(&u_bm, 10, 18);
+    paint_glyph(&b_bm, 34, 18);
+
+    egui::IconData {
+        rgba,
+        width: size,
+        height: size,
+    }
+}
+
 fn main() {
     let app_dir = resolve_app_dir();
     let args: Vec<String> = std::env::args().collect();
@@ -210,6 +284,7 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 920.0])
             .with_min_inner_size([1024.0, 680.0])
+            .with_icon(Arc::new(build_app_icon()))
             .with_title("UmaBest — Team Trials Оптимизатор"),
         ..Default::default()
     };

@@ -509,6 +509,7 @@ pub struct AppConfig {
     pub selected_rental_parent2: HashMap<String, String>,
     pub preferred_scenario_id: i32,
     pub scenario_mode: String,
+    pub onboarding_completed: bool,
 }
 
 impl Default for AppConfig {
@@ -526,6 +527,7 @@ impl Default for AppConfig {
             selected_rental_parent2: HashMap::new(),
             preferred_scenario_id: 5,
             scenario_mode: "auto".to_string(),
+            onboarding_completed: false,
         }
     }
 }

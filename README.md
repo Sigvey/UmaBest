@@ -31,25 +31,22 @@ UmaBest анализирует данные вашего аккаунта (*пе
 
 ## Быстрый старт
 
-1. Скачайте актуальный **`UmaBest.exe`** со страницы [**Releases**](https://github.com/Sigvey/UmaBest/releases/latest) и распакуйте в отдельную папку (например, `D:\UmaBest`).
-2. Скачайте **`umadump.exe`** из репозитория [**werseter/umadump**](https://github.com/werseter/umadump) и положите в подпапку `umadump/`:
+1. Скачайте актуальный **`UmaBest.exe`** со страницы [**Releases**](https://github.com/Sigvey/UmaBest/releases/latest) и поместите его в отдельную папку (например, `D:\UmaBest`).
+2. Запустите `UmaBest.exe` — на новом устройстве автоматически откроется **мастер первичной настройки**:
+   - **Шаг 1**: перейдите по ссылке на [**werseter/umadump**](https://github.com/werseter/umadump) и **перетащите `umadump.exe`** прямо в окно мастера (или выберите через проводник) — программа сама установит его в `umadump/`.
+   - **Шаг 2** *(опционально)*: перейдите на [**uma.moe**](https://uma.moe/) и вставьте свой **API-ключ (`X-API-Key`)** для поиска перентов и доноров MLB-карт.
+3. Запустите *Umamusume* и нажмите **«Сделать дамп»**. База `master.mdb` подхватывается из Steam автоматически, а весь кеш и конфиг сохраняются в `%LOCALAPPDATA%\UmaBest\`, чтобы рядом с `UmaBest.exe` оставалась только папка `umadump/`:
 
 ```text
 UmaBest/
 ├── UmaBest.exe
-├── umabest_config.json        # создаётся автоматически (см. umabest_config.example.json)
 └── umadump/
-    ├── umadump.exe            # с https://github.com/werseter/umadump
+    ├── umadump.exe            # устанавливается перетаскиванием в мастер настройки
     ├── card_data.json         # создаётся при снятии дампа
     ├── support_card_data.json
     ├── trained_chara_data.json
     └── friend_data.json
 ```
-
-3. Запустите `UmaBest.exe`:
-   - База **`master.mdb`** подхватывается автоматически из установленной Steam-версии игры (либо указывается вручную во вкладке **Настройки**).
-   - Для снятия актуального дампа запустите игру и нажмите **«Сделать дамп»** (результат появится во вкладке **Дамп (umadump)**).
-   - *(Опционально)* Укажите ваш **API-ключ `uma.moe`** во вкладке **Настройки** для живого поиска 2-го перента и доноров карт.
 
 ---
 
