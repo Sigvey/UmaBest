@@ -1,0 +1,376 @@
+use crate::affinity::{affinity_badge, AffinityCalculator};
+use crate::models::*;
+use std::collections::HashMap;
+
+pub fn get_pink_surface_factor_name(cat_index: usize) -> &'static str {
+    if cat_index == 4 { "Dirt" } else { "Turf" }
+}
+
+pub fn get_pink_surface_group_id(cat_index: usize) -> i32 {
+    if cat_index == 4 { 12 } else { 11 }
+}
+
+pub fn get_pink_distance_factor_name(cat_index: usize) -> &'static str {
+    match cat_index {
+        0 => "Sprint",
+        1 | 4 => "Mile",
+        2 => "Medium",
+        _ => "Long",
+    }
+}
+
+pub fn get_pink_distance_group_id(cat_index: usize) -> i32 {
+    match cat_index {
+        0 => 31,
+        1 | 4 => 32,
+        2 => 33,
+        _ => 34,
+    }
+}
+
+pub fn required_stars_for_aptitude(current_rank: i32, target_rank: i32) -> i32 {
+    if current_rank >= target_rank {
+        return 0;
+    }
+    let diff = (target_rank - current_rank).min(4);
+    1 + 3 * (diff - 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_parent_plan(
+    master: &MasterData,
+    affinity: &mut AffinityCalculator,
+    trainee: &MasterCard,
+    account: &AccountData,
+    cat_index: usize,
+    style_id: i32,
+    selected_local_p1_id: i64,
+    cached_rental_candidates: Option<&[UmaMoeCandidate]>,
+    selected_rental_key: Option<&str>,
+) -> ParentPairPlan {
+    let mut plan = ParentPairPlan::default();
+    let surf_name = get_pink_surface_factor_name(cat_index);
+    let dist_name = get_pink_distance_factor_name(cat_index);
+    let surf_apt = trainee.get_surface_aptitude(cat_index);
+    let dist_apt = trainee.get_distance_aptitude(cat_index);
+    let need_surf_stars = required_stars_for_aptitude(surf_apt, 7);
+    let need_dist_stars = required_stars_for_aptitude(dist_apt, 7);
+
+    let mut ranked_p1: Vec<(f64, LocalParentOption)> = Vec::new();
+    let mut vet_by_id: HashMap<i64, &TrainedChara> = HashMap::new();
+
+    for v in &account.veterans {
+        vet_by_id.insert(v.trained_chara_id, v);
+        if v.chara_id == trainee.chara_id {
+            continue;
+        }
+        let aff = affinity.compute_single_branch_affinity(trainee.chara_id, v);
+        let surf_stars = v.lineage_pink_stars.get(surf_name).copied().unwrap_or(0);
+        let dist_stars = v.lineage_pink_stars.get(dist_name).copied().unwrap_or(0);
+        let blue_stars = v.blue_stars_total;
+        let spd_sta_pow = v.lineage_blue_stars.get("Speed").copied().unwrap_or(0)
+            + v.lineage_blue_stars.get("Stamina").copied().unwrap_or(0)
+            + v.lineage_blue_stars.get("Power").copied().unwrap_or(0)
+            + v.lineage_blue_stars.get("Wit").copied().unwrap_or(0);
+
+        let mut sc = (aff as f64) * 0.8 + (blue_stars as f64) * 9.0 + (spd_sta_pow as f64) * 3.5 + (v.white_stars_total as f64) * 1.4;
+        if need_surf_stars > 0 {
+            sc += (need_surf_stars.min(surf_stars) as f64) * 28.0;
+        } else {
+            sc += (surf_stars as f64) * 4.0;
+        }
+        if need_dist_stars > 0 {
+            sc += (need_dist_stars.min(dist_stars) as f64) * 24.0;
+        } else {
+            sc += (dist_stars as f64) * 10.0;
+        }
+        ranked_p1.push((sc, build_local_option(v, aff, sc)));
+    }
+    ranked_p1.sort_by(|a, b| b.0.total_cmp(&a.0));
+
+    for (_, opt) in ranked_p1.iter().take(6) {
+        plan.top_local_parent_1.push(opt.clone());
+    }
+
+    if selected_local_p1_id > 0 {
+        if let Some((_, found)) = ranked_p1.iter().find(|(_, opt)| opt.trained_chara_id == selected_local_p1_id) {
+            plan.parent_1 = Some(found.clone());
+        }
+    }
+    if plan.parent_1.is_none() && !plan.top_local_parent_1.is_empty() {
+        plan.parent_1 = Some(plan.top_local_parent_1[0].clone());
+    }
+
+    let p1_vet = plan.parent_1.as_ref().and_then(|p| vet_by_id.get(&p.trained_chara_id).copied());
+    plan.ideal_parent_2 = build_ideal_blueprint(master, affinity, trainee, p1_vet, cat_index, style_id);
+
+    let mut merged_by_acc: HashMap<String, UmaMoeCandidate> = HashMap::new();
+    for ff in &account.following_friends {
+        if ff.parent_chara_id <= 0 {
+            continue;
+        }
+        let fc = from_following_friend(ff);
+        merged_by_acc.insert(fc.account_id.clone(), fc);
+    }
+
+    let mut uma_moe_only_count = 0;
+    if let Some(cached) = cached_rental_candidates {
+        for item in cached {
+            let mut uc = item.clone();
+            if let Ok(aid) = uc.account_id.parse::<i64>() {
+                if account.friend_by_id.contains_key(&aid) {
+                    uc.is_following_friend = true;
+                    uc.source_label = "Уже в друзьях (uma.moe)".to_string();
+                }
+            }
+            if uc.source_label.is_empty() {
+                uc.source_label = "uma.moe".to_string();
+            }
+            merged_by_acc.insert(uc.account_id.clone(), uc);
+            uma_moe_only_count += 1;
+        }
+    }
+
+    if !merged_by_acc.is_empty() {
+        let mut scored: Vec<UmaMoeCandidate> = Vec::new();
+        for mut c in merged_by_acc.into_values() {
+            if c.main_chara_id == trainee.chara_id {
+                continue;
+            }
+            if let Some(v1) = p1_vet {
+                if c.main_chara_id == v1.chara_id {
+                    continue;
+                }
+            }
+            let mut comb_aff = affinity.compute_full_lineage_affinity(trainee.chara_id, p1_vet, Some(&c));
+            if c.api_affinity_score > comb_aff {
+                comb_aff = c.api_affinity_score;
+            }
+            c.combined_affinity = comb_aff;
+            c.affinity_symbol = affinity_badge(comb_aff).to_string();
+
+            let p1_blue = p1_vet.map(|v| v.blue_stars_total).unwrap_or(0);
+            let c_blue = count_stars_from_tags(&c.blue_tags);
+            c.combined_blue_stars = p1_blue + c_blue;
+            let p1_surf = p1_vet.and_then(|v| v.lineage_pink_stars.get(surf_name).copied()).unwrap_or(0);
+            let p1_dist = p1_vet.and_then(|v| v.lineage_pink_stars.get(dist_name).copied()).unwrap_or(0);
+            let c_surf = count_pink_group_stars(&c.pink_spark_ids, get_pink_surface_group_id(cat_index));
+            let c_dist = count_pink_group_stars(&c.pink_spark_ids, get_pink_distance_group_id(cat_index));
+            c.target_pink_stars = if need_surf_stars > 0 { c_surf } else { 0 } + c_dist;
+            c.combined_pink_stars = p1_surf + c_surf + p1_dist + c_dist;
+
+            let mut cs = (comb_aff as f64) * 1.1
+                + (c.white_count as f64) * 6.0
+                + (c.win_count as f64) * 2.5
+                + (c_blue as f64) * 14.0
+                + (c_dist as f64) * 18.0;
+            if need_surf_stars > 0 {
+                let rem_s = (need_surf_stars - p1_surf).max(0);
+                cs += (rem_s.min(c_surf) as f64) * 35.0;
+            }
+            if need_dist_stars > 0 {
+                let rem_d = (need_dist_stars - p1_dist).max(0);
+                cs += (rem_d.min(c_dist) as f64) * 30.0;
+            }
+            if comb_aff >= 151 {
+                cs += 45.0;
+            }
+            if (0..1000).contains(&c.follower_num) {
+                cs += 15.0;
+            }
+            if c.is_following_friend {
+                cs += 22.0;
+            }
+            c.combined_score = (cs * 10.0).round() / 10.0;
+            c.match_summary = format!(
+                "{} · Affinity {} ({}) · {}★ {} · White {}",
+                c.source_label, c.combined_affinity, c.affinity_symbol, c_dist, dist_name, c.white_count
+            );
+            scored.push(c);
+        }
+        scored.sort_by(|a, b| b.combined_score.total_cmp(&a.combined_score));
+        plan.uma_moe_candidates = scored.into_iter().take(15).collect();
+
+        if let Some(key) = selected_rental_key {
+            if let Some(found) = plan.uma_moe_candidates.iter().find(|c| c.candidate_key == key) {
+                plan.selected_rental_parent_2 = Some(found.clone());
+            }
+        }
+        if plan.selected_rental_parent_2.is_none() && !plan.uma_moe_candidates.is_empty() {
+            plan.selected_rental_parent_2 = Some(plan.uma_moe_candidates[0].clone());
+        }
+        let friend_shown = plan.uma_moe_candidates.iter().filter(|c| c.is_following_friend).count();
+        plan.search_status = if uma_moe_only_count > 0 {
+            format!("Показано {} (из друзей: {}, uma.moe: {})", plan.uma_moe_candidates.len(), friend_shown, uma_moe_only_count)
+        } else {
+            format!("Подобрано из ваших друзей ({}). Нажмите «Подобрать на uma.moe» для поиска ещё лучших.", friend_shown)
+        };
+    } else {
+        plan.search_status = "Ожидает поиска на uma.moe (или используйте готовый UQL-запрос)".to_string();
+    }
+
+    plan
+}
+
+fn from_following_friend(ff: &FollowingFriend) -> UmaMoeCandidate {
+    let mut c = UmaMoeCandidate {
+        account_id: ff.viewer_id.to_string(),
+        trainer_name: ff.name.clone(),
+        follower_num: -1,
+        last_updated: ff.last_login_time.clone(),
+        main_card_id: ff.parent_card_id,
+        main_chara_id: ff.parent_chara_id,
+        main_name: ff.parent_name.clone(),
+        parent_rank: ff.parent_rank_score,
+        is_following_friend: true,
+        ..Default::default()
+    };
+    if ff.is_enriched_from_uma_moe {
+        c.candidate_key = format!("friend:{}:{}:full", ff.viewer_id, ff.parent_card_id);
+        c.source_label = "Уже в друзьях (полная ветка)".to_string();
+        c.left_card_id = ff.left_card_id;
+        c.left_chara_id = ff.left_chara_id;
+        c.left_name = ff.left_name.clone();
+        c.right_card_id = ff.right_card_id;
+        c.right_chara_id = ff.right_chara_id;
+        c.right_name = ff.right_name.clone();
+        c.win_count = ff.lineage_win_count;
+        c.white_count = ff.lineage_white_count;
+        c.blue_spark_ids = ff.lineage_blue_spark_ids.clone();
+        c.pink_spark_ids = ff.lineage_pink_spark_ids.clone();
+        c.blue_tags = ff.lineage_blue_tags.clone();
+        c.pink_tags = ff.lineage_pink_tags.clone();
+        c.green_tags = ff.parent_green_tags.clone();
+        c.white_tags = ff.parent_white_tags.clone();
+        c.main_win_saddles = ff.main_win_saddles.clone();
+        c.left_win_saddles = ff.left_win_saddles.clone();
+        c.right_win_saddles = ff.right_win_saddles.clone();
+    } else {
+        c.candidate_key = format!("friend:{}:{}", ff.viewer_id, ff.parent_card_id);
+        c.source_label = "Уже в друзьях (main из umadump)".to_string();
+        c.white_count = ff.parent_white_count;
+        c.blue_tags = ff.parent_blue_tags.clone();
+        c.pink_tags = ff.parent_pink_tags.clone();
+        c.green_tags = ff.parent_green_tags.clone();
+        c.white_tags = ff.parent_white_tags.clone();
+        for pf in &ff.parent_factors {
+            if pf.factor_type == 1 {
+                c.blue_spark_ids.push(pf.group_id * 100 + pf.stars);
+            } else if pf.factor_type == 2 {
+                c.pink_spark_ids.push(pf.group_id * 100 + pf.stars);
+            }
+        }
+    }
+    c
+}
+
+fn build_ideal_blueprint(
+    master: &MasterData,
+    affinity: &mut AffinityCalculator,
+    trainee: &MasterCard,
+    p1_vet: Option<&TrainedChara>,
+    cat_index: usize,
+    style_id: i32,
+) -> IdealRentalBlueprint {
+    let mut bp = IdealRentalBlueprint::default();
+    let surf_name = get_pink_surface_factor_name(cat_index);
+    let dist_name = get_pink_distance_factor_name(cat_index);
+    let surf_apt = trainee.get_surface_aptitude(cat_index);
+    let dist_apt = trainee.get_distance_aptitude(cat_index);
+
+    let p1_surf = p1_vet.and_then(|v| v.lineage_pink_stars.get(surf_name).copied()).unwrap_or(0);
+    let p1_dist = p1_vet.and_then(|v| v.lineage_pink_stars.get(dist_name).copied()).unwrap_or(0);
+    let need_surf = (required_stars_for_aptitude(surf_apt, 7) - p1_surf).max(0);
+    let need_dist = (required_stars_for_aptitude(dist_apt, 7) - p1_dist).max(0);
+
+    if need_surf > 0 {
+        bp.needed_pink_name = surf_name.to_string();
+        bp.needed_pink_stars = need_surf.clamp(3, 9);
+        bp.secondary_pink_name = dist_name.to_string();
+        bp.note = format!("Нужен {} ≥ {}★ для выхода поверхности на A ({} + свой P1 = {}★).", surf_name, bp.needed_pink_stars, surf_name, p1_surf);
+    } else if need_dist > 0 {
+        bp.needed_pink_name = dist_name.to_string();
+        bp.needed_pink_stars = need_dist.clamp(3, 9);
+        bp.secondary_pink_name = surf_name.to_string();
+        bp.note = format!("Нужен {} ≥ {}★ для выхода дистанции на A.", dist_name, bp.needed_pink_stars);
+    } else {
+        bp.needed_pink_name = dist_name.to_string();
+        bp.needed_pink_stars = 6;
+        bp.secondary_pink_name = style_name_en(style_id).to_string();
+        bp.note = format!("Базовые аптитуды уже A — ищем максимум {}★ для апгрейда в S-ранг + белые искры/URA.", dist_name);
+    }
+
+    bp.needed_blue_priority = match cat_index {
+        3 => "Stamina 9★ (или Stamina 6★ + Power 3★)",
+        2 => "Stamina 6-9★ / Speed 6-9★",
+        _ => "Power 6-9★ или Stamina 6★ / Speed 6-9★",
+    }
+    .to_string();
+
+    let p1_chara = p1_vet.map(|v| v.chara_id).unwrap_or(0);
+    let top_charas = affinity.get_top_affinity_charas(trainee.chara_id, p1_chara, 5);
+    bp.recommended_parent_chars = top_charas.iter().map(|&id| master.get_chara_name(id)).collect();
+    bp.recommended_parent_chara_ids = top_charas;
+
+    let mut uql = format!("{} >= {}", bp.needed_pink_name, bp.needed_pink_stars);
+    if cat_index == 3 {
+        uql.push_str("; Stamina >= 6");
+    } else if cat_index == 2 {
+        uql.push_str("; (Stamina + Power + Speed) >= 7");
+    } else {
+        uql.push_str("; (Power + Speed + Stamina) >= 7");
+    }
+    uql.push_str("; Wins >= 10");
+    bp.uql_query = uql;
+    bp.uma_moe_url = "https://uma.moe/inheritance".to_string();
+    bp
+}
+
+fn build_local_option(v: &TrainedChara, aff: i32, sc: f64) -> LocalParentOption {
+    let blue_tags: Vec<String> = v.lineage_blue_stars.iter().map(|(k, val)| format!("{} {}★", k, val)).collect();
+    let pink_tags: Vec<String> = v.lineage_pink_stars.iter().map(|(k, val)| format!("{} {}★", k, val)).collect();
+    let white_tags: Vec<String> = v
+        .factors
+        .iter()
+        .filter(|f| f.factor_type >= 4)
+        .take(6)
+        .map(|f| format!("{} {}★", f.name, f.stars))
+        .collect();
+    let summary = format!("{} ({} pts) · Aff {} · {}", v.name, v.rank_score, aff, blue_tags.join(", "));
+    LocalParentOption {
+        trained_chara_id: v.trained_chara_id,
+        card_id: v.card_id,
+        chara_id: v.chara_id,
+        name: v.name.clone(),
+        rank_score: v.rank_score,
+        affinity_to_trainee: aff,
+        score: (sc * 10.0).round() / 10.0,
+        blue_tags,
+        pink_tags,
+        white_tags,
+        summary,
+    }
+}
+
+fn count_pink_group_stars(pink_ids: &[i32], group_prefix: i32) -> i32 {
+    pink_ids
+        .iter()
+        .filter(|&&id| id / 100 == group_prefix)
+        .map(|&id| id % 100)
+        .max()
+        .unwrap_or(0)
+}
+
+pub fn count_stars_from_tags(tags: &[String]) -> i32 {
+    let mut total = 0;
+    for t in tags {
+        if let Some(idx) = t.find('★') {
+            if let Some(sp) = t[..idx].rfind(' ') {
+                if let Ok(val) = t[sp + 1..idx].parse::<i32>() {
+                    total += val;
+                }
+            }
+        }
+    }
+    total
+}

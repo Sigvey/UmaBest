@@ -1,0 +1,2965 @@
+use crate::affinity::AffinityCalculator;
+use crate::img_cache::{ImageCache, ImageKey};
+use crate::master_db::load_master_db;
+use crate::models::*;
+use crate::optimizer::build_optimal_plan;
+use crate::umadump_loader::load_account;
+use crate::umadump_runner::UmadumpRunner;
+use crate::umamoe::UmaMoeClient;
+use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Plan,
+    Current,
+    Friends,
+    Account,
+    Dump,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountSubTab {
+    Cards,
+    Supports,
+    Veterans,
+}
+
+pub enum BgMsg {
+    KeyTested { ok: bool, msg: String },
+    SlotSearched { slot_key: String, cands: Vec<UmaMoeCandidate>, msg: String },
+    SupportSearched { sc_id: i32, holders: Vec<SupportHolderRow>, msg: String },
+    BatchProgress { done: usize, total: usize, msg: String },
+    BatchFinished { updates: Vec<(String, Vec<UmaMoeCandidate>)>, msg: String },
+    EnrichProgress { done: usize, total: usize, msg: String },
+    EnrichFinished { updates: HashMap<i64, UmaMoeCandidate>, msg: String },
+}
+
+pub struct AppCore {
+    pub app_dir: PathBuf,
+    pub config_path: PathBuf,
+    pub config: AppConfig,
+    pub master: Arc<MasterData>,
+    pub account: AccountData,
+    pub umamoe: Arc<UmaMoeClient>,
+    pub dumper: UmadumpRunner,
+    pub slot_rental_cache: HashMap<String, Vec<UmaMoeCandidate>>,
+    pub friend_enrichment_cache: HashMap<i64, UmaMoeCandidate>,
+    pub plan: TeamTrialsPlan,
+}
+
+impl AppCore {
+    pub fn load_from_disk(app_dir: PathBuf) -> Self {
+        let config_path = app_dir.join("umabest_config.json");
+        let config = load_or_create_config(&config_path);
+        let cache_dir = app_dir.join("cache");
+        let umamoe = Arc::new(UmaMoeClient::new(&cache_dir));
+        let slot_rental_cache = umamoe.load_slot_cache();
+        let friend_enrichment_cache = umamoe.load_friend_enrichment_cache();
+
+        let umadump_dir = resolve_umadump_dir(&config, &app_dir);
+        let umadump_exe = UmadumpRunner::find_umadump_exe(&config.umadump_exe_path, &app_dir);
+        let dumper = UmadumpRunner::new(umadump_exe, umadump_dir.to_string_lossy().into_owned());
+
+        let master = Arc::new(load_master_db(&config.master_db_path, &app_dir));
+        let mut account = load_account(&umadump_dir, &master);
+        apply_friend_enrichments(&mut account, &friend_enrichment_cache);
+        sort_account_collections(&mut account);
+        let mut affinity = AffinityCalculator::new(&master);
+        let plan = build_optimal_plan(&master, &mut affinity, &account, &config, &slot_rental_cache);
+
+        Self {
+            app_dir,
+            config_path,
+            config,
+            master,
+            account,
+            umamoe,
+            dumper,
+            slot_rental_cache,
+            friend_enrichment_cache,
+            plan,
+        }
+    }
+
+    pub fn save_config(&self) {
+        if let Ok(json) = serde_json::to_string_pretty(&self.config) {
+            let _ = fs::write(&self.config_path, json);
+        }
+    }
+
+    pub fn reload_data(&mut self, reload_master: bool) {
+        if reload_master {
+            self.master = Arc::new(load_master_db(&self.config.master_db_path, &self.app_dir));
+        }
+        let umadump_dir = resolve_umadump_dir(&self.config, &self.app_dir);
+        let umadump_exe = UmadumpRunner::find_umadump_exe(&self.config.umadump_exe_path, &self.app_dir);
+        self.dumper
+            .update_paths(umadump_exe, umadump_dir.to_string_lossy().into_owned());
+        self.account = load_account(&umadump_dir, &self.master);
+        apply_friend_enrichments(&mut self.account, &self.friend_enrichment_cache);
+        sort_account_collections(&mut self.account);
+        self.recalculate_plan();
+    }
+
+    pub fn recalculate_plan(&mut self) {
+        let mut affinity = AffinityCalculator::new(&self.master);
+        self.plan = build_optimal_plan(&self.master, &mut affinity, &self.account, &self.config, &self.slot_rental_cache);
+    }
+}
+
+fn load_or_create_config(path: &PathBuf) -> AppConfig {
+    if let Ok(txt) = fs::read_to_string(path) {
+        if let Ok(cfg) = serde_json::from_str::<AppConfig>(&txt) {
+            return cfg;
+        }
+    }
+    AppConfig::default()
+}
+
+fn resolve_umadump_dir(config: &AppConfig, app_dir: &PathBuf) -> PathBuf {
+    if !config.umadump_dir.trim().is_empty() {
+        PathBuf::from(config.umadump_dir.trim())
+    } else {
+        app_dir.join("umadump")
+    }
+}
+
+fn sort_account_collections(acc: &mut AccountData) {
+    acc.owned_supports.sort_by(|a, b| b.general_score.total_cmp(&a.general_score));
+    acc.veterans.sort_by(|a, b| b.rank_score.cmp(&a.rank_score));
+}
+
+fn apply_friend_enrichments(acc: &mut AccountData, cache: &HashMap<i64, UmaMoeCandidate>) {
+    for ff in &mut acc.following_friends {
+        let Some(uc) = cache.get(&ff.viewer_id) else { continue };
+        ff.is_enriched_from_uma_moe = true;
+        ff.left_card_id = uc.left_card_id;
+        ff.left_chara_id = uc.left_chara_id;
+        ff.left_name = uc.left_name.clone();
+        ff.right_card_id = uc.right_card_id;
+        ff.right_chara_id = uc.right_chara_id;
+        ff.right_name = uc.right_name.clone();
+        ff.lineage_win_count = uc.win_count;
+        ff.lineage_white_count = uc.white_count;
+        ff.lineage_blue_spark_ids = uc.blue_spark_ids.clone();
+        ff.lineage_pink_spark_ids = uc.pink_spark_ids.clone();
+        ff.lineage_blue_tags = uc.blue_tags.clone();
+        ff.lineage_pink_tags = uc.pink_tags.clone();
+        ff.main_win_saddles = uc.main_win_saddles.clone();
+        ff.left_win_saddles = uc.left_win_saddles.clone();
+        ff.right_win_saddles = uc.right_win_saddles.clone();
+    }
+}
+
+pub struct UmaBestApp {
+    core: AppCore,
+    img_cache: ImageCache,
+    active_tab: ActiveTab,
+    acc_subtab: AccountSubTab,
+    modal_slot_key: Option<String>,
+    rental_expanded: bool,
+    selected_skill_id: Option<i32>,
+    borrow_search_sc_id: i32,
+    borrow_holders: Vec<SupportHolderRow>,
+    borrow_status: String,
+    borrow_searching: bool,
+    slot_searching: bool,
+
+    friend_filter: String,
+    friend_search: String,
+    acc_search: String,
+
+    dump_verbose: bool,
+    dump_meta_path: String,
+    dump_status_cache: Option<(DumpStatusDto, Instant)>,
+
+    cfg_apikey: String,
+    cfg_master: String,
+    cfg_umadump_dir: String,
+    cfg_umadump_exe: String,
+    cfg_allow_apt: bool,
+    cfg_diversity: bool,
+    cfg_scenario_mode: String,
+    key_test_msg: String,
+    key_test_ok: Option<bool>,
+    cfg_save_msg: String,
+
+    batch_running: bool,
+    batch_done: usize,
+    batch_total: usize,
+    batch_msg: String,
+
+    enrich_running: bool,
+    enrich_done: usize,
+    enrich_total: usize,
+    enrich_msg: String,
+
+    toast: Option<(String, Instant)>,
+    bg_tx: Sender<BgMsg>,
+    bg_rx: Receiver<BgMsg>,
+}
+
+impl Drop for UmaBestApp {
+    fn drop(&mut self) {
+        let _ = self.core.dumper.stop();
+    }
+}
+
+impl UmaBestApp {
+    pub fn new(app_dir: PathBuf, ctx: egui::Context) -> Self {
+        let core = AppCore::load_from_disk(app_dir.clone());
+        let img_cache = ImageCache::new(&app_dir.join("cache"), ctx);
+        let (bg_tx, bg_rx) = mpsc::channel();
+
+        let mut app = Self {
+            cfg_apikey: core.config.uma_moe_api_key.clone(),
+            cfg_master: core.config.master_db_path.clone(),
+            cfg_umadump_dir: if core.config.umadump_dir.is_empty() {
+                core.account.umadump_dir.clone()
+            } else {
+                core.config.umadump_dir.clone()
+            },
+            cfg_umadump_exe: if core.config.umadump_exe_path.is_empty() {
+                core.dumper.get_status().exe_path
+            } else {
+                core.config.umadump_exe_path.clone()
+            },
+            cfg_allow_apt: core.config.allow_aptitude_upgrade,
+            cfg_diversity: core.config.prefer_style_diversity,
+            cfg_scenario_mode: if core.config.scenario_mode.is_empty() {
+                "auto".to_string()
+            } else {
+                core.config.scenario_mode.clone()
+            },
+            core,
+            img_cache,
+            active_tab: ActiveTab::Plan,
+            acc_subtab: AccountSubTab::Cards,
+            modal_slot_key: None,
+            rental_expanded: false,
+            selected_skill_id: None,
+            borrow_search_sc_id: 0,
+            borrow_holders: Vec::new(),
+            borrow_status: String::new(),
+            borrow_searching: false,
+            slot_searching: false,
+            friend_filter: "all".to_string(),
+            friend_search: String::new(),
+            acc_search: String::new(),
+            dump_verbose: false,
+            dump_meta_path: String::new(),
+            dump_status_cache: None,
+            key_test_msg: String::new(),
+            key_test_ok: None,
+            cfg_save_msg: String::new(),
+            batch_running: false,
+            batch_done: 0,
+            batch_total: 0,
+            batch_msg: String::new(),
+            enrich_running: false,
+            enrich_done: 0,
+            enrich_total: 0,
+            enrich_msg: String::new(),
+            toast: None,
+            bg_tx,
+            bg_rx,
+        };
+        app.sync_config_fields();
+        app
+    }
+
+    fn sync_config_fields(&mut self) {
+        self.cfg_apikey = self.core.config.uma_moe_api_key.clone();
+        self.cfg_master = self.core.config.master_db_path.clone();
+        self.cfg_umadump_dir = if self.core.config.umadump_dir.is_empty() {
+            self.core.account.umadump_dir.clone()
+        } else {
+            self.core.config.umadump_dir.clone()
+        };
+        self.cfg_umadump_exe = if self.core.config.umadump_exe_path.is_empty() {
+            self.core.dumper.get_status().exe_path
+        } else {
+            self.core.config.umadump_exe_path.clone()
+        };
+        self.cfg_allow_apt = self.core.config.allow_aptitude_upgrade;
+        self.cfg_diversity = self.core.config.prefer_style_diversity;
+        self.cfg_scenario_mode = if self.core.config.scenario_mode.is_empty() {
+            "auto".to_string()
+        } else {
+            self.core.config.scenario_mode.clone()
+        };
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
+    }
+
+    fn copy_with_toast(&mut self, ctx: &egui::Context, text: &str, label: &str) {
+        ctx.copy_text(text.to_string());
+        self.show_toast(format!("{} скопирован: {}", label, text));
+    }
+
+    fn poll_background(&mut self, ctx: &egui::Context) {
+        if self.img_cache.poll(ctx) {
+            ctx.request_repaint();
+        }
+        if self.core.dumper.take_reload_pending() {
+            self.core.reload_data(false);
+            self.show_toast("Данные umadump обновлены!");
+        }
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            match msg {
+                BgMsg::KeyTested { ok, msg } => {
+                    self.key_test_ok = Some(ok);
+                    self.key_test_msg = msg;
+                }
+                BgMsg::SlotSearched { slot_key, cands, msg } => {
+                    self.slot_searching = false;
+                    if !cands.is_empty() {
+                        self.core.slot_rental_cache.insert(slot_key, cands);
+                        self.core.umamoe.save_slot_cache(&self.core.slot_rental_cache);
+                        self.core.recalculate_plan();
+                    }
+                    self.show_toast(msg);
+                }
+                BgMsg::SupportSearched { sc_id, holders, msg } => {
+                    self.borrow_searching = false;
+                    self.borrow_search_sc_id = sc_id;
+                    self.borrow_holders = holders;
+                    self.borrow_status = msg;
+                }
+                BgMsg::BatchProgress { done, total, msg } => {
+                    self.batch_running = true;
+                    self.batch_done = done;
+                    self.batch_total = total;
+                    self.batch_msg = msg;
+                }
+                BgMsg::BatchFinished { updates, msg } => {
+                    self.batch_running = false;
+                    for (sk, cands) in updates {
+                        if !cands.is_empty() {
+                            self.core.slot_rental_cache.insert(sk, cands);
+                        }
+                    }
+                    self.core.umamoe.save_slot_cache(&self.core.slot_rental_cache);
+                    self.core.recalculate_plan();
+                    self.show_toast(msg);
+                }
+                BgMsg::EnrichProgress { done, total, msg } => {
+                    self.enrich_running = true;
+                    self.enrich_done = done;
+                    self.enrich_total = total;
+                    self.enrich_msg = msg;
+                }
+                BgMsg::EnrichFinished { updates, msg } => {
+                    self.enrich_running = false;
+                    for (vid, cand) in updates {
+                        self.core.friend_enrichment_cache.insert(vid, cand);
+                    }
+                    self.core.umamoe.save_friend_enrichment_cache(&self.core.friend_enrichment_cache);
+                    apply_friend_enrichments(&mut self.core.account, &self.core.friend_enrichment_cache);
+                    self.core.recalculate_plan();
+                    self.show_toast(msg);
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn start_batch_search(&mut self) {
+        if self.batch_running {
+            return;
+        }
+        if self.core.config.uma_moe_api_key.trim().is_empty() {
+            self.show_toast("Укажите uma.moe API Key во вкладке Настройки!");
+            return;
+        }
+        let mut slots: Vec<RunnerPlan> = Vec::new();
+        for cp in &self.core.plan.categories {
+            for r in &cp.runners {
+                slots.push(r.clone());
+            }
+        }
+        if slots.is_empty() {
+            return;
+        }
+        self.batch_running = true;
+        self.batch_done = 0;
+        self.batch_total = slots.len();
+        self.batch_msg = "Запуск подбора на uma.moe...".to_string();
+
+        let umamoe = Arc::clone(&self.core.umamoe);
+        let master = Arc::clone(&self.core.master);
+        let api_key = self.core.config.uma_moe_api_key.clone();
+        let friend_ids: HashSet<i64> = self.core.account.friend_viewer_ids.iter().copied().collect();
+        let tx = self.bg_tx.clone();
+
+        thread::spawn(move || {
+            let total = slots.len();
+            let mut updates = Vec::new();
+            for (i, rp) in slots.iter().enumerate() {
+                let _ = tx.send(BgMsg::BatchProgress {
+                    done: i,
+                    total,
+                    msg: format!("Поиск {}/{}: {} ({})...", i + 1, total, rp.name, rp.category_name),
+                });
+                let (cands, _) = umamoe.search_rental_parents_for_runner(&master, rp, &api_key, &friend_ids);
+                if !cands.is_empty() {
+                    updates.push((rp.slot_key.clone(), cands));
+                }
+            }
+            let _ = tx.send(BgMsg::BatchFinished {
+                updates,
+                msg: format!("Подбор на uma.moe завершён ({}/{}).", total, total),
+            });
+        });
+    }
+
+    fn start_friend_enrichment(&mut self) {
+        if self.enrich_running {
+            return;
+        }
+        if self.core.config.uma_moe_api_key.trim().is_empty() {
+            self.show_toast("Укажите uma.moe API Key во вкладке Настройки!");
+            return;
+        }
+        let friends_to_check: Vec<(i64, String)> = self
+            .core
+            .account
+            .following_friends
+            .iter()
+            .filter(|f| !self.core.friend_enrichment_cache.contains_key(&f.viewer_id))
+            .map(|f| (f.viewer_id, f.name.clone()))
+            .collect();
+        if friends_to_check.is_empty() {
+            self.show_toast("Все друзья уже проверены на uma.moe.");
+            return;
+        }
+        self.enrich_running = true;
+        self.enrich_done = 0;
+        self.enrich_total = friends_to_check.len();
+        self.enrich_msg = "Уточнение веток друзей на uma.moe...".to_string();
+
+        let umamoe = Arc::clone(&self.core.umamoe);
+        let master = Arc::clone(&self.core.master);
+        let api_key = self.core.config.uma_moe_api_key.clone();
+        let tx = self.bg_tx.clone();
+
+        thread::spawn(move || {
+            let total = friends_to_check.len();
+            let mut updates = HashMap::new();
+            let mut enriched = 0;
+            for (i, (vid, name)) in friends_to_check.iter().enumerate() {
+                let _ = tx.send(BgMsg::EnrichProgress {
+                    done: i,
+                    total,
+                    msg: format!("Друзья {}/{}: {}...", i + 1, total, name),
+                });
+                if let Some(cand) = umamoe.lookup_trainer_inheritance(&master, *vid, &api_key) {
+                    updates.insert(*vid, cand);
+                    enriched += 1;
+                }
+            }
+            let _ = tx.send(BgMsg::EnrichFinished {
+                updates,
+                msg: format!("Ветки друзей обновлены: найдено на uma.moe {} из {}.", enriched, total),
+            });
+        });
+    }
+
+    fn trigger_dump(&mut self, mode: &str) {
+        self.dump_status_cache = None;
+        match self.core.dumper.start(mode, self.dump_verbose, &self.dump_meta_path) {
+            Ok(msg) => self.show_toast(msg),
+            Err(e) => self.show_toast(e),
+        }
+    }
+
+    fn current_dump_status(&mut self) -> DumpStatusDto {
+        let stale = match &self.dump_status_cache {
+            Some((_, at)) => at.elapsed() >= Duration::from_millis(350),
+            None => true,
+        };
+        if stale {
+            let st = self.core.dumper.get_status();
+            self.dump_status_cache = Some((st.clone(), Instant::now()));
+            st
+        } else {
+            self.dump_status_cache.as_ref().unwrap().0.clone()
+        }
+    }
+}
+
+impl eframe::App for UmaBestApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_background(ctx);
+
+        let dump_running = self.core.dumper.is_running();
+        if dump_running || self.batch_running || self.enrich_running || self.slot_searching || self.borrow_searching {
+            ctx.request_repaint_after(Duration::from_millis(200));
+        }
+
+        // Top Header + Status + Navigation
+        egui::TopBottomPanel::top("topbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(14, 21, 28))
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(31, 46, 61))),
+            )
+            .show(ctx, |ui| {
+                // Row 1: Brand + Primary Actions (single non-wrapped horizontal row for reliable right_to_left)
+                ui.horizontal(|ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(16, 185, 129))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(9, 6))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("UB").strong().size(15.0).color(Color32::from_rgb(6, 33, 25)));
+                        });
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("UmaBest").strong().size(17.0).color(Color32::WHITE));
+                            ui.label(RichText::new("Team Trials").strong().size(12.0).color(Color32::from_rgb(52, 211, 153)));
+                        });
+                        let hdr_sum = format!(
+                            "Персов: {} · Карт: {} · Ветеранов: {} · Друзей: {} · Дамп: {}",
+                            self.core.account.owned_cards.len(),
+                            self.core.account.owned_supports.len(),
+                            self.core.account.veterans.len(),
+                            self.core.account.following_friends.len(),
+                            self.core.account.last_dump_time
+                        );
+                        ui.label(RichText::new(hdr_sum).size(11.5).color(Color32::from_rgb(140, 159, 179)));
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if btn_secondary(ui, "Пересчитать").clicked() {
+                            self.core.reload_data(false);
+                            self.show_toast("Команда пересчитана!");
+                        }
+                        if btn_amber_enabled(ui, !self.batch_running, "Подобрать всех перентов (uma.moe)").clicked() {
+                            self.start_batch_search();
+                        }
+                        if btn_primary(ui, "Сделать дамп").clicked() {
+                            self.active_tab = ActiveTab::Dump;
+                            self.trigger_dump("once");
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                // Row 2: Status Pills
+                ui.horizontal_wrapped(|ui| {
+                    status_pill(
+                        ui,
+                        if self.core.master.is_loaded { "master.mdb: OK" } else { "master.mdb: Не найден" },
+                        self.core.master.is_loaded,
+                    );
+                    status_pill(
+                        ui,
+                        &if self.core.account.is_loaded {
+                            format!(
+                                "umadump: {}/{}/{}",
+                                self.core.account.owned_cards.len(),
+                                self.core.account.owned_supports.len(),
+                                self.core.account.veterans.len()
+                            )
+                        } else {
+                            "umadump: нет данных".to_string()
+                        },
+                        self.core.account.is_loaded,
+                    );
+                    let has_key = !self.core.config.uma_moe_api_key.trim().is_empty();
+                    status_pill(
+                        ui,
+                        if has_key { "uma.moe: Ключ задан" } else { "uma.moe: Без API-ключа" },
+                        has_key,
+                    );
+                    if dump_running {
+                        status_pill(ui, "umadump: работает в фоне", true);
+                    }
+                });
+
+                if self.batch_running {
+                    ui.add_space(6.0);
+                    let frac = if self.batch_total > 0 {
+                        (self.batch_done as f32) / (self.batch_total as f32)
+                    } else {
+                        0.0
+                    };
+                    ui.add(egui::ProgressBar::new(frac).text(&self.batch_msg).desired_height(16.0));
+                }
+
+                ui.add_space(6.0);
+
+                // Row 3: Navigation Tabs
+                ui.horizontal_wrapped(|ui| {
+                    for (tab, label) in [
+                        (ActiveTab::Plan, "Оптимальная команда (План)"),
+                        (ActiveTab::Current, "Текущая команда (Ветераны)"),
+                        (ActiveTab::Friends, "Друзья (Аудит)"),
+                        (ActiveTab::Account, "Аккаунт"),
+                        (ActiveTab::Dump, "Дамп (umadump)"),
+                        (ActiveTab::Settings, "Настройки"),
+                    ] {
+                        let selected = self.active_tab == tab;
+                        if tab_pill_btn(ui, label, selected).clicked() {
+                            self.active_tab = tab;
+                            if tab == ActiveTab::Dump {
+                                self.dump_status_cache = None;
+                            }
+                        }
+                    }
+                });
+            });
+
+        // Main Content
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(Color32::from_rgb(11, 17, 22)).inner_margin(Margin::same(16)))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.active_tab {
+                    ActiveTab::Plan => self.render_plan_tab(ui, ctx),
+                    ActiveTab::Current => self.render_current_tab(ui),
+                    ActiveTab::Friends => self.render_friends_tab(ui, ctx),
+                    ActiveTab::Account => self.render_account_tab(ui),
+                    ActiveTab::Dump => {
+                        let ds = self.current_dump_status();
+                        self.render_dump_tab(ui, &ds);
+                    }
+                    ActiveTab::Settings => self.render_settings_tab(ui),
+                });
+            });
+
+        // Runner Build Modal
+        if let Some(slot_key) = self.modal_slot_key.clone() {
+            self.render_runner_modal(ctx, &slot_key);
+        }
+
+        // Toast overlay
+        if let Some((msg, until)) = &self.toast {
+            if Instant::now() < *until {
+                egui::Area::new(egui::Id::new("toast_area"))
+                    .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(30, 41, 59))
+                            .stroke(Stroke::new(1.2_f32, Color32::from_rgb(16, 185, 129)))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(msg).strong().color(Color32::WHITE));
+                            });
+                    });
+                ctx.request_repaint_after(Duration::from_millis(250));
+            } else {
+                self.toast = None;
+            }
+        }
+    }
+}
+
+impl UmaBestApp {
+    fn render_plan_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut open_slot: Option<String> = None;
+        let mut pin_action: Option<(String, i32, bool)> = None;
+        let mut exclude_chara: Option<i32> = None;
+        let mut reset_overrides = false;
+
+        // Summary strip
+        ui.horizontal_wrapped(|ui| {
+            let gain = self.core.plan.total_expected_tt_score - self.core.plan.current_team_tt_score;
+            stat_card(
+                ui,
+                "Ожидаемый потенциал команды",
+                &fmt_num(self.core.plan.total_expected_tt_score),
+                Color32::from_rgb(245, 158, 11),
+                Some(&format!(
+                    "Support +{}% · Opp +15% = ×{}",
+                    self.core.plan.support_bonus_pct, self.core.plan.team_score_multiplier
+                )),
+            );
+            stat_card(
+                ui,
+                "Текущая команда (ветераны)",
+                &fmt_num(self.core.plan.current_team_tt_score),
+                Color32::WHITE,
+                Some(&format!("База: {}", fmt_num(self.core.plan.current_base_score))),
+            );
+            stat_card(
+                ui,
+                "Потенциал прироста",
+                &format!("{}{}", if gain >= 0.0 { "+" } else { "" }, fmt_num(gain)),
+                Color32::from_rgb(16, 185, 129),
+                None,
+            );
+            ui.add_space(8.0);
+            if btn_secondary(ui, "Сбросить пины и исключения").clicked() {
+                reset_overrides = true;
+            }
+        });
+
+        for w in &self.core.plan.warnings {
+            ui.add_space(6.0);
+            egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 30))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(RichText::new(w).color(Color32::from_rgb(252, 211, 77))).wrap());
+                });
+        }
+
+        ui.add_space(12.0);
+        for cat in &self.core.plan.categories {
+            card_box(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&cat.category_name_ru).strong().size(16.0).color(Color32::WHITE));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("Сумма категории: {}", fmt_num(cat.total_category_score)))
+                                .strong()
+                                .color(Color32::from_rgb(245, 158, 11)),
+                        );
+                    });
+                });
+                ui.separator();
+                ui.columns(cat.runners.len().max(1), |cols| {
+                    for (idx, run) in cat.runners.iter().enumerate() {
+                        let ui = &mut cols[idx];
+                        let border_col = if run.is_ace {
+                            Color32::from_rgba_unmultiplied(245, 158, 11, 160)
+                        } else {
+                            Color32::from_rgb(31, 46, 61)
+                        };
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(14, 22, 29))
+                            .stroke(Stroke::new(1.0_f32, border_col))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal_top(|ui| {
+                                    if let Some(tex) = self.img_cache.get(ImageKey::Chara(run.chara_id, run.card_id), ctx) {
+                                        let img = egui::Image::new((tex.id(), tex.size_vec2())).fit_to_exact_size(Vec2::new(42.0, 50.0));
+                                        ui.add(img);
+                                    } else {
+                                        placeholder_box(ui, Vec2::new(42.0, 50.0));
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.add(egui::Label::new(RichText::new(&run.name).strong().size(13.5).color(Color32::WHITE)).wrap());
+                                        ui.horizontal_wrapped(|ui| {
+                                            if run.is_ace {
+                                                color_pill(ui, "ACE +10%", Color32::from_rgb(70, 48, 18), Color32::from_rgb(251, 191, 36));
+                                            }
+                                            render_scenario_badge(ui, run.scenario_id, &run.scenario_short_name);
+                                            color_pill(ui, &run.style_name, Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
+                                            if run.is_pinned {
+                                                color_pill(ui, "PIN", Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                            }
+                                        });
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Апт: {}/{}/{} · ★{} · Пот.{}",
+                                            run.surface_apt, run.distance_apt, run.style_apt, run.rarity, run.talent_level
+                                        ))
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(140, 159, 179)),
+                                    );
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(fmt_num(run.expected_tt_score))
+                                                .strong()
+                                                .size(13.5)
+                                                .color(Color32::from_rgb(251, 191, 36)),
+                                        );
+                                    });
+                                });
+                                ui.add_space(4.0);
+                                ui.add(egui::Label::new(RichText::new(format!("Дека: {}", run.deck.deck_pattern)).size(12.0)).wrap());
+                                let borrow_str = run
+                                    .deck
+                                    .borrow_card
+                                    .as_ref()
+                                    .map(|b| b.name.as_str())
+                                    .unwrap_or("—");
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(format!("Borrow: {}", borrow_str)).size(11.5).color(Color32::from_rgb(180, 194, 208)));
+                                    if run.deck.borrow_card.as_ref().is_some_and(|b| b.borrow_in_friends) {
+                                        color_pill(ui, "В друзьях", Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                    }
+                                });
+
+                                let p1_txt = run
+                                    .parents
+                                    .parent_1
+                                    .as_ref()
+                                    .map(|p| format!("{} (Aff {})", p.name, p.affinity_to_trainee))
+                                    .unwrap_or_else(|| "Нет ветерана".to_string());
+                                let p2_txt = if let Some(sel) = &run.parents.selected_rental_parent_2 {
+                                    format!(
+                                        "{} ({} {}, ID: {}){}",
+                                        sel.main_name,
+                                        sel.affinity_symbol,
+                                        sel.combined_affinity,
+                                        sel.account_id,
+                                        if sel.is_following_friend { " [В друзьях]" } else { "" }
+                                    )
+                                } else {
+                                    format!(
+                                        "Нужен: {} {}★",
+                                        run.parents.ideal_parent_2.needed_pink_name, run.parents.ideal_parent_2.needed_pink_stars
+                                    )
+                                };
+                                ui.add(egui::Label::new(RichText::new(format!("P1: {}", p1_txt)).size(11.5).color(Color32::from_rgb(140, 159, 179))).wrap());
+                                ui.add(egui::Label::new(RichText::new(format!("P2: {}", p2_txt)).size(11.5).color(Color32::from_rgb(140, 159, 179))).wrap());
+
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if btn_primary(ui, "Билд и перенты").clicked() {
+                                        open_slot = Some(run.slot_key.clone());
+                                    }
+                                    if btn_secondary(ui, if run.is_pinned { "Открепить" } else { "Закрепить" }).clicked() {
+                                        pin_action = Some((run.slot_key.clone(), run.card_id, run.is_pinned));
+                                    }
+                                    if btn_danger(ui, "✕").on_hover_text("Исключить персонажа из подбора").clicked() {
+                                        exclude_chara = Some(run.chara_id);
+                                    }
+                                });
+                            });
+                    }
+                });
+            });
+            ui.add_space(10.0);
+        }
+
+        if reset_overrides {
+            self.core.config.pinned_slots.clear();
+            self.core.config.excluded_chara_ids.clear();
+            self.core.config.selected_local_parent1.clear();
+            self.core.config.selected_rental_parent2.clear();
+            self.core.save_config();
+            self.core.recalculate_plan();
+            self.show_toast("Пины и исключения сброшены");
+        } else if let Some((sk, cid, was_pinned)) = pin_action {
+            if was_pinned {
+                self.core.config.pinned_slots.remove(&sk);
+            } else {
+                self.core.config.pinned_slots.insert(sk, cid);
+            }
+            self.core.save_config();
+            self.core.recalculate_plan();
+        } else if let Some(cid) = exclude_chara {
+            if !self.core.config.excluded_chara_ids.contains(&cid) {
+                self.core.config.excluded_chara_ids.push(cid);
+            }
+            self.core.save_config();
+            self.core.recalculate_plan();
+        }
+
+        if let Some(sk) = open_slot {
+            self.modal_slot_key = Some(sk);
+            self.rental_expanded = false;
+            self.selected_skill_id = None;
+            self.borrow_holders.clear();
+            self.borrow_status.clear();
+            ctx.request_repaint();
+        }
+    }
+
+    fn render_runner_modal(&mut self, ctx: &egui::Context, slot_key: &str) {
+        let Some(run) = self.find_runner(slot_key).cloned() else {
+            self.modal_slot_key = None;
+            return;
+        };
+
+        let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut p1_change: Option<i64> = None;
+        let mut p2_select: Option<String> = None;
+        let mut do_search_slot = false;
+        let mut do_search_borrow: Option<i32> = None;
+        let mut copy_req: Option<(String, &'static str)> = None;
+        let mut clicked_skill: Option<(i32, bool)> = None; // (skill_id, force_open)
+
+        let screen = ctx.screen_rect();
+        let modal_w = (screen.width() - 32.0).min(1240.0).max(400.0);
+        let modal_h = (screen.height() - 32.0).min(860.0).max(320.0);
+
+        // Dark semi-transparent backdrop behind modal
+        egui::Area::new(egui::Id::new("runner_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(screen.size());
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(4, 8, 13, 175));
+                if resp.clicked() {
+                    close_modal = true;
+                }
+            });
+
+        egui::Window::new("runner_build_modal")
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .fixed_size(Vec2::new(modal_w, modal_h))
+            .max_size(Vec2::new(modal_w, modal_h))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(13, 20, 27))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 66, 88)))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                let inner_w = (modal_w - 28.0).max(360.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+
+                // Custom styled modal header bar
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(RichText::new(&run.name).strong().size(18.0).color(Color32::WHITE)).truncate());
+                    if run.is_ace {
+                        color_pill(ui, "ACE +10%", Color32::from_rgb(70, 48, 18), Color32::from_rgb(251, 191, 36));
+                    }
+                    render_scenario_badge(ui, run.scenario_id, &run.scenario_short_name);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "{} · {} · TT {}",
+                                run.category_name,
+                                run.style_name,
+                                fmt_num(run.expected_tt_score)
+                            ))
+                            .size(12.5)
+                            .color(Color32::from_rgb(140, 159, 179)),
+                        )
+                        .truncate(),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if btn_secondary(ui, "✕ Закрыть").clicked() {
+                            close_modal = true;
+                        }
+                    });
+                });
+                ui.separator();
+
+                let content_w = (inner_w - 14.0).max(340.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("modal_body_scroll")
+                    .max_width(inner_w)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(content_w);
+                        ui.set_max_width(content_w);
+
+                        // 1. HERO OVERVIEW
+                        let left_col_w = 192.0_f32;
+                        let right_col_w = (content_w - left_col_w - 10.0).max(200.0);
+                        ui.horizontal_top(|ui| {
+                            // Left portrait column
+                            ui.allocate_ui_with_layout(Vec2::new(left_col_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgb(16, 28, 38))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(31, 46, 61)))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .inner_margin(Margin::same(12))
+                                    .show(ui, |ui| {
+                                        ui.set_width((left_col_w - 24.0).max(120.0));
+                                        ui.vertical_centered(|ui| {
+                                            if let Some(tex) = self.img_cache.get(ImageKey::Chara(run.chara_id, run.card_id), ctx) {
+                                                let img = egui::Image::new((tex.id(), tex.size_vec2()))
+                                                    .fit_to_exact_size(Vec2::new(152.0, 182.0));
+                                                ui.add(img);
+                                            } else {
+                                                placeholder_box(ui, Vec2::new(152.0, 182.0));
+                                            }
+                                            ui.add_space(6.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                color_pill(ui, &run.style_name, Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
+                                                color_pill(
+                                                    ui,
+                                                    &format!("★{} · Пот. Lv{}", run.rarity, run.talent_level),
+                                                    Color32::from_rgb(30, 41, 52),
+                                                    Color32::WHITE,
+                                                );
+                                            });
+                                            ui.add_space(4.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(format!(
+                                                        "Рост: {}",
+                                                        if run.growth_summary.is_empty() { "—" } else { &run.growth_summary }
+                                                    ))
+                                                    .size(11.5)
+                                                    .color(Color32::from_rgb(140, 159, 179)),
+                                                )
+                                                .wrap(),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!("TT счёт: {}", fmt_num(run.expected_tt_score)))
+                                                    .strong()
+                                                    .size(14.5)
+                                                    .color(Color32::from_rgb(251, 191, 36)),
+                                            );
+                                        });
+                                    });
+                            });
+
+                            ui.add_space(8.0);
+
+                            // Right hero stats/aptitudes/breakdown
+                            ui.allocate_ui_with_layout(Vec2::new(right_col_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.set_max_width(right_col_w);
+                                card_box(ui, |ui| {
+                                    let ap = &run.all_aptitudes;
+                                    let active_surf = if run.category_index == 4 { "Dirt" } else { "Turf" };
+                                    let active_dist = match run.category_index {
+                                        0 => "Short",
+                                        2 => "Medium",
+                                        3 => "Long",
+                                        _ => "Mile",
+                                    };
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new("Поверхность:").size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                                        apt_chip(ui, "Turf", ap.get("Turf").map(|s| s.as_str()).unwrap_or(&run.surface_apt), active_surf == "Turf");
+                                        apt_chip(ui, "Dirt", ap.get("Dirt").map(|s| s.as_str()).unwrap_or(&run.surface_apt), active_surf == "Dirt");
+                                        ui.add_space(6.0);
+                                        ui.label(RichText::new("Дистанция:").size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                                        for d in ["Short", "Mile", "Medium", "Long"] {
+                                            let lbl = if d == "Medium" { "Med" } else { d };
+                                            apt_chip(ui, lbl, ap.get(d).map(|s| s.as_str()).unwrap_or("?"), active_dist == d);
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.label(RichText::new("Стиль:").size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                                        for st in ["Front", "Pace", "Late", "End"] {
+                                            apt_chip(ui, st, ap.get(st).map(|s| s.as_str()).unwrap_or("?"), run.style_name == st);
+                                        }
+                                    });
+
+                                    ui.add_space(8.0);
+                                    ui.columns(5, |cols| {
+                                        for (idx, (stat_key, def_cap)) in [
+                                            ("Speed", 1500),
+                                            ("Stamina", 1400),
+                                            ("Power", 1500),
+                                            ("Guts", 1300),
+                                            ("Wit", 1300),
+                                        ]
+                                        .iter()
+                                        .enumerate()
+                                        {
+                                            let proj = run.projected_stats.get(*stat_key).copied().unwrap_or(0);
+                                            let target = run.target_stats.get(*stat_key).copied().unwrap_or(0);
+                                            let cap = run.scenario_caps.get(*stat_key).copied().unwrap_or(*def_cap);
+                                            render_stat_bar(&mut cols[idx], stat_key, proj, target, cap);
+                                        }
+                                    });
+
+                                    ui.add_space(8.0);
+                                    let bd = &run.score_breakdown;
+                                    ui.columns(6, |cols| {
+                                        bd_cell(&mut cols[0], "Финиш", &fmt_num(bd.placement_pts), false);
+                                        bd_cell(&mut cols[1], &format!("Скиллы (~{})", bd.expected_skill_procs), &fmt_num(bd.skill_activation_pts), false);
+                                        bd_cell(&mut cols[2], "Позиционир.", &fmt_num(bd.good_positioning_pts), false);
+                                        bd_cell(&mut cols[3], "Старт/Время", &fmt_num(bd.start_and_time_pts), false);
+                                        bd_cell(&mut cols[4], "Wit / ACE", &format!("{}% / +{}", bd.projected_wit_proc_pct, fmt_num(bd.ace_bonus_pts)), false);
+                                        bd_cell(&mut cols[5], &format!("Итого (×{})", self.core.plan.team_score_multiplier), &fmt_num(bd.multiplied_total_pts), true);
+                                    });
+
+                                    ui.add_space(8.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new("Уникальный скилл:").strong());
+                                        if render_skill_chip_btn(ui, ctx, &mut self.img_cache, run.unique_skill_icon_id, &run.unique_skill_name) {
+                                            clicked_skill = Some((run.unique_skill_id, true));
+                                        }
+                                        ui.label(
+                                            RichText::new(format!("(надёжность в TT ~{}%)", run.unique_reliability))
+                                                .size(12.0)
+                                                .color(Color32::from_rgb(140, 159, 179)),
+                                        );
+                                    });
+                                    if !run.build_notes.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&run.build_notes)
+                                                    .size(12.0)
+                                                    .color(Color32::from_rgb(140, 159, 179)),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    if !run.awakening_unlock_items.is_empty() {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new("★ Потенциал откроет:").size(12.0).color(Color32::from_rgb(252, 211, 77)));
+                                            for aw in &run.awakening_unlock_items {
+                                                let lbl = format!("{} ({})", aw.name, aw.source);
+                                                if render_skill_chip_btn(ui, ctx, &mut self.img_cache, aw.icon_id, &lbl) {
+                                                    clicked_skill = Some((aw.skill_id, true));
+                                                }
+                                            }
+                                        });
+                                    } else if !run.awakening_notes.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(format!("★ {}", run.awakening_notes.join(" · ")))
+                                                    .size(12.0)
+                                                    .color(Color32::from_rgb(252, 211, 77)),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                            });
+                        });
+
+                        ui.add_space(10.0);
+
+                        // 2. SUPPORT DECK (2 rows x 3 cards with covers + scenario comparison)
+                        card_box(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(format!("Колода поддержки ({})", run.deck.deck_pattern)).strong().size(15.5));
+                                render_scenario_badge(ui, run.deck.scenario_id, &run.deck.scenario_short_name);
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("5 своих + 1 Borrow MLB Lv50 · Рейтинг деки: {}", run.deck.deck_score))
+                                                .size(12.0)
+                                                .color(Color32::from_rgb(140, 159, 179)),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                            if !run.deck.scenario_bonus_summary.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&run.deck.scenario_bonus_summary)
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(140, 159, 179)),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            if !run.scenario_reason.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&run.scenario_reason)
+                                            .size(12.0)
+                                            .color(Color32::from_rgb(140, 159, 179)),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                            ui.add_space(6.0);
+
+                            for chunk in run.deck.cards.chunks(3) {
+                                ui.columns(3, |cols| {
+                                    for (idx, dc) in chunk.iter().enumerate() {
+                                        let ui = &mut cols[idx];
+                                        let bg = if dc.is_borrow {
+                                            Color32::from_rgb(28, 25, 16)
+                                        } else {
+                                            Color32::from_rgb(14, 22, 29)
+                                        };
+                                        let brd = if dc.is_borrow {
+                                            Color32::from_rgba_unmultiplied(245, 158, 11, 160)
+                                        } else {
+                                            Color32::from_rgb(31, 46, 61)
+                                        };
+                                        egui::Frame::new()
+                                            .fill(bg)
+                                            .stroke(Stroke::new(1.0_f32, brd))
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::same(10))
+                                            .show(ui, |ui| {
+                                                let card_inner_w = ui.available_width();
+                                                let det_w = (card_inner_w - 70.0 - 8.0).max(90.0);
+                                                ui.horizontal_top(|ui| {
+                                                    ui.allocate_ui_with_layout(Vec2::new(68.0, 0.0), egui::Layout::top_down(egui::Align::Center), |ui| {
+                                                        if let Some(tex) = self.img_cache.get(ImageKey::Support(dc.support_card_id), ctx) {
+                                                            let img = egui::Image::new((tex.id(), tex.size_vec2()))
+                                                                .fit_to_exact_size(Vec2::new(64.0, 84.0));
+                                                            ui.add(img);
+                                                        } else {
+                                                            placeholder_box(ui, Vec2::new(64.0, 84.0));
+                                                        }
+                                                        color_pill(ui, &dc.type_name, support_type_color(&dc.type_name), Color32::WHITE);
+                                                    });
+                                                    ui.allocate_ui_with_layout(Vec2::new(det_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                                        ui.vertical(|ui| {
+                                                            ui.add(egui::Label::new(RichText::new(&dc.name).strong().size(12.5)).wrap());
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                if dc.is_borrow {
+                                                                    color_pill(ui, "BORROW", Color32::from_rgb(70, 48, 18), Color32::from_rgb(252, 211, 77));
+                                                                } else {
+                                                                    color_pill(ui, "Своя", Color32::from_rgb(30, 41, 52), Color32::WHITE);
+                                                                }
+                                                            });
+                                                            let pips: String = (0..4).map(|k| if k < dc.limit_break { '♦' } else { '◇' }).collect();
+                                                            ui.label(
+                                                                RichText::new(format!("{}  {}  Lv{} · {}", dc.rarity_label, pips, dc.level, dc.score))
+                                                                    .size(11.5)
+                                                                    .color(Color32::from_rgb(251, 191, 36)),
+                                                            );
+                                                            if !dc.scenario_bonus_note.is_empty() {
+                                                                color_pill(ui, &dc.scenario_bonus_note, Color32::from_rgb(46, 33, 74), Color32::from_rgb(221, 214, 254));
+                                                            }
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    RichText::new(&dc.reason)
+                                                                        .size(11.0)
+                                                                        .color(Color32::from_rgb(140, 159, 179)),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        });
+                                                    });
+                                                });
+                                                ui.add_space(4.0);
+                                                ui.columns(4, |mc| {
+                                                    dm_cell(&mut mc[0], "Friend", &format!("+{}%", dc.friendship_bonus));
+                                                    dm_cell(&mut mc[1], "TrainEff", &format!("+{}%", dc.training_eff));
+                                                    dm_cell(&mut mc[2], "Spec", &format!("{}", dc.specialty_priority));
+                                                    dm_cell(&mut mc[3], "Race/SP", &format!("{}%/+{}", dc.race_bonus, dc.skill_point_bonus));
+                                                });
+                                                ui.columns(4, |mc| {
+                                                    dm_cell(&mut mc[0], "Mood", &format!("+{}%", dc.mood_effect));
+                                                    dm_cell(&mut mc[1], "HintLv", &format!("+{}", dc.hint_levels));
+                                                    dm_cell(&mut mc[2], "Статы", &dc.stat_bonus_text);
+                                                    dm_cell(&mut mc[3], "Score", &format!("{}", dc.score));
+                                                });
+                                                if !dc.key_skill_tiers.is_empty() {
+                                                    ui.add_space(4.0);
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        for sk in &dc.key_skill_tiers {
+                                                            let (bg, fg) = if sk.color_tier == "gold" {
+                                                                (Color32::from_rgb(245, 190, 24), Color32::from_rgb(69, 26, 3))
+                                                            } else {
+                                                                (Color32::from_rgb(226, 232, 240), Color32::from_rgb(15, 23, 42))
+                                                            };
+                                                            if mini_skill_button(ui, ctx, &mut self.img_cache, sk.icon_id, &sk.name, bg, fg) {
+                                                                clicked_skill = Some((sk.skill_id, true));
+                                                            }
+                                                        }
+                                                    });
+                                                }
+                                                if dc.is_borrow {
+                                                    if !dc.borrow_friends.is_empty() {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!("✓ Уже есть у друзей: {}", dc.borrow_friends.join("; ")))
+                                                                    .size(11.5)
+                                                                    .color(Color32::from_rgb(110, 231, 183)),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                    ui.add_space(4.0);
+                                                    let b_lbl = if self.borrow_searching && self.borrow_search_sc_id == dc.support_card_id {
+                                                        "Поиск донора на uma.moe..."
+                                                    } else {
+                                                        "Найти донора MLB на uma.moe"
+                                                    };
+                                                    if btn_amber_enabled(
+                                                        ui,
+                                                        !(self.borrow_searching && self.borrow_search_sc_id == dc.support_card_id),
+                                                        b_lbl,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        do_search_borrow = Some(dc.support_card_id);
+                                                    }
+                                                    if self.borrow_search_sc_id == dc.support_card_id && !self.borrow_status.is_empty() {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&self.borrow_status)
+                                                                    .size(11.5)
+                                                                    .color(Color32::from_rgb(140, 159, 179)),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                        for h in self.borrow_holders.iter().take(8) {
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                if h.is_friend {
+                                                                    color_pill(ui, "Друг", Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                                                }
+                                                                let fol = if h.follower_num >= 0 { format!(" · Fol:{}", h.follower_num) } else { String::new() };
+                                                                ui.label(RichText::new(format!("{} · LB{}{}", h.trainer_name, h.limit_break, fol)).size(11.5));
+                                                                if btn_copy_chip(ui, &format!("ID: {}", h.account_id)).clicked() {
+                                                                    copy_req = Some((h.account_id.clone(), "Trainer ID"));
+                                                                }
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                    }
+                                });
+                                ui.add_space(6.0);
+                            }
+
+                            if !run.scenario_comparisons.is_empty() {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("Сравнение сценариев для этого билда").strong().size(13.0));
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("scen_cmp_scroll")
+                                    .max_width((content_w - 28.0).max(300.0))
+                                    .show(ui, |ui| {
+                                    egui::Grid::new("scen_cmp_grid")
+                                        .striped(true)
+                                        .max_col_width(220.0)
+                                        .spacing([14.0, 4.0])
+                                        .show(ui, |ui| {
+                                            for hdr in ["Сценарий", "Колода", "Borrow", "Статы (Spd/Sta/Pow/Gut/Wit)", "Скиллы", "TT-счёт", "vs Grand Masters"] {
+                                                ui.label(RichText::new(hdr).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                                            }
+                                            ui.end_row();
+                                            for sc in &run.scenario_comparisons {
+                                                ui.horizontal(|ui| {
+                                                    render_scenario_badge(ui, sc.scenario_id, &sc.short_name);
+                                                    if sc.is_recommended {
+                                                        color_pill(ui, "Выбран", Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                                    }
+                                                });
+                                                ui.label(RichText::new(&sc.deck_pattern).size(12.0));
+                                                ui.label(RichText::new(&sc.borrow_name).size(12.0));
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{}/{}/{}/{}/{}",
+                                                        sc.projected_speed, sc.projected_stamina, sc.projected_power, sc.projected_guts, sc.projected_wit
+                                                    ))
+                                                    .size(12.0),
+                                                );
+                                                ui.label(RichText::new(format!("~{}", sc.skill_budget_count)).size(12.0));
+                                                ui.label(RichText::new(fmt_num(sc.expected_tt_score)).strong().size(12.0));
+                                                if sc.is_latest {
+                                                    ui.label(RichText::new("базовый").size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                                                } else {
+                                                    let d = sc.diff_vs_latest.round() as i32;
+                                                    let col = if d > 0 { Color32::from_rgb(110, 231, 183) } else { Color32::from_rgb(252, 165, 165) };
+                                                    ui.label(RichText::new(format!("{}{}", if d >= 0 { "+" } else { "" }, d)).size(12.0).color(col));
+                                                }
+                                                ui.end_row();
+                                            }
+                                        });
+                                });
+                            }
+                        });
+
+                        ui.add_space(10.0);
+
+                        // 3. RECOMMENDED SKILLS IN GAME COLORS + CLICK-TO-EXPAND DRAWER
+                        if !run.recommended_skills.is_empty() {
+                            card_box(ui, |ui| {
+                                ui.label(RichText::new("Рекомендуемые скиллы для Team Trials").strong().size(15.5));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new("Нажмите на скилл, чтобы раскрыть подробное и игровое описание")
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(140, 159, 179)),
+                                    );
+                                    color_pill(ui, "Радужные: ульты", Color32::from_rgb(212, 240, 232), Color32::from_rgb(15, 23, 42));
+                                    color_pill(ui, "Розовые: эволюции", Color32::from_rgb(251, 207, 232), Color32::from_rgb(80, 7, 36));
+                                    color_pill(ui, "Золотые: Gold", Color32::from_rgb(253, 224, 71), Color32::from_rgb(69, 26, 3));
+                                    color_pill(ui, "Белые: White", Color32::from_rgb(226, 232, 240), Color32::from_rgb(15, 23, 42));
+                                });
+                                ui.add_space(8.0);
+
+                                let skill_cols = if content_w >= 1000.0 {
+                                    4
+                                } else if content_w >= 720.0 {
+                                    3
+                                } else {
+                                    2
+                                };
+                                for row in run.recommended_skills.chunks(skill_cols) {
+                                    ui.columns(skill_cols, |cols| {
+                                        for (i, sk) in row.iter().enumerate() {
+                                            let is_selected = self.selected_skill_id == Some(sk.skill_id);
+                                            if render_skill_pill(&mut cols[i], ctx, &mut self.img_cache, sk, is_selected) {
+                                                clicked_skill = Some((sk.skill_id, false));
+                                            }
+                                        }
+                                    });
+                                    ui.add_space(6.0);
+                                }
+
+                                let anim_open = ctx.animate_bool(egui::Id::new("skill_drawer_open"), self.selected_skill_id.is_some());
+                                if anim_open > 0.01 {
+                                    if let Some(sid) = self.selected_skill_id {
+                                        if let Some(sk) = find_skill_in_runner(&run, sid) {
+                                            ui.add_space(10.0 * anim_open);
+                                            egui::Frame::new()
+                                                .fill(Color32::from_rgb(12, 20, 28))
+                                                .stroke(Stroke::new(1.5_f32, Color32::from_rgb(52, 211, 153)))
+                                                .corner_radius(CornerRadius::same(10))
+                                                .inner_margin(Margin::same(14))
+                                                .show(ui, |ui| {
+                                                    ui.horizontal(|ui| {
+                                                        if let Some(tex) = self.img_cache.get(ImageKey::Skill(sk.icon_id), ctx) {
+                                                            ui.add(egui::Image::new((tex.id(), tex.size_vec2())).fit_to_exact_size(Vec2::new(34.0, 34.0)));
+                                                        }
+                                                        ui.vertical(|ui| {
+                                                            ui.label(
+                                                                RichText::new(format!("{}{}", sk.name, if sk.is_locked { " 🔒" } else { "" }))
+                                                                    .strong()
+                                                                    .size(15.5)
+                                                                    .color(Color32::WHITE),
+                                                            );
+                                                            ui.horizontal_wrapped(|ui| {
+                                                                color_pill(ui, tier_label_ru(&sk.color_tier), Color32::from_rgb(30, 41, 52), Color32::WHITE);
+                                                                color_pill(
+                                                                    ui,
+                                                                    &format!("Тип: {}", sk.skill_type_label),
+                                                                    Color32::from_rgb(20, 46, 68),
+                                                                    Color32::from_rgb(125, 211, 252),
+                                                                );
+                                                                color_pill(ui, &format!("Источник: {}", sk.source), Color32::from_rgb(30, 41, 52), Color32::WHITE);
+                                                                if sk.is_locked {
+                                                                    color_pill(ui, "Нужно поднять Potential", Color32::from_rgb(70, 48, 18), Color32::from_rgb(252, 211, 77));
+                                                                }
+                                                            });
+                                                        });
+                                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                                                            if btn_secondary(ui, "✕ Свернуть").clicked() {
+                                                                clicked_skill = Some((sid, false));
+                                                            }
+                                                        });
+                                                    });
+
+                                                    ui.add_space(8.0);
+                                                    ui.columns(2, |cols| {
+                                                        egui::Frame::new()
+                                                            .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 18))
+                                                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(16, 185, 129, 110)))
+                                                            .corner_radius(CornerRadius::same(8))
+                                                            .inner_margin(Margin::same(10))
+                                                            .show(&mut cols[0], |ui| {
+                                                                ui.label(RichText::new("НОРМАЛЬНОЕ ОПИСАНИЕ (МЕХАНИКА)").strong().size(11.0).color(Color32::from_rgb(110, 231, 183)));
+                                                                ui.add_space(4.0);
+                                                                ui.add(egui::Label::new(RichText::new(format!("Эффект: {}", sk.effects_text)).size(12.5)).wrap());
+                                                                ui.add(egui::Label::new(RichText::new(format!("Условия: {}", sk.conditions_text)).size(12.5)).wrap());
+                                                                ui.add(egui::Label::new(RichText::new(format!("Суть: {}", sk.human_description)).size(12.5)).wrap());
+                                                            });
+                                                        egui::Frame::new()
+                                                            .fill(Color32::from_rgb(9, 15, 21))
+                                                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 58, 72)))
+                                                            .corner_radius(CornerRadius::same(8))
+                                                            .inner_margin(Margin::same(10))
+                                                            .show(&mut cols[1], |ui| {
+                                                                ui.label(RichText::new("ОПИСАНИЕ ИЗ ИГРЫ").strong().size(11.0).color(Color32::from_rgb(140, 159, 179)));
+                                                                ui.add_space(4.0);
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(if sk.description.is_empty() {
+                                                                            "Нет описания в master.mdb"
+                                                                        } else {
+                                                                            &sk.description
+                                                                        })
+                                                                        .size(12.5),
+                                                                    )
+                                                                    .wrap(),
+                                                                );
+                                                            });
+                                                    });
+
+                                                    ui.add_space(8.0);
+                                                    let wit_txt = if sk.no_wit_check {
+                                                        "100% (без проверки Wit)".to_string()
+                                                    } else {
+                                                        format!("{}%", sk.wit_pct)
+                                                    };
+                                                    ui.columns(4, |cols| {
+                                                        bd_cell(&mut cols[0], "Базовые очки", &sk.base_trigger_pts.to_string(), false);
+                                                        bd_cell(&mut cols[1], "Шанс условия", &format!("{}%", sk.condition_pct), false);
+                                                        bd_cell(&mut cols[2], "Шанс от Wit", &wit_txt, false);
+                                                        bd_cell(&mut cols[3], "Прок / Вклад", &format!("{}% · ~{} TT", sk.reliability_pct, sk.expected_tt_score), true);
+                                                    });
+                                                });
+                                        }
+                                    }
+                                }
+                            });
+                        }
+
+                        ui.add_space(10.0);
+
+                        // 4. PARENTS (Local P1 + Collapsible Rental P2, natural 50/50 split)
+                        ui.columns(2, |cols| {
+                            // Local Parent 1
+                            card_box(&mut cols[0], |ui| {
+                                let col_w = ui.available_width();
+                                ui.label(RichText::new("Локальный Перент 1 (ваш ветеран)").strong().size(15.0));
+                                ui.add_space(6.0);
+                                if !run.parents.top_local_parent_1.is_empty() {
+                                    let cur_id = run.parents.parent_1.as_ref().map(|p| p.trained_chara_id).unwrap_or(0);
+                                    let cur_label = run
+                                        .parents
+                                        .parent_1
+                                        .as_ref()
+                                        .map(|p| p.summary.as_str())
+                                        .unwrap_or("Выбрать...");
+                                    egui::ComboBox::from_id_salt("combo_local_p1")
+                                        .selected_text(cur_label)
+                                        .truncate()
+                                        .width(col_w.max(140.0))
+                                        .show_ui(ui, |ui| {
+                                            for lp in &run.parents.top_local_parent_1 {
+                                                if ui.selectable_label(lp.trained_chara_id == cur_id, &lp.summary).clicked() {
+                                                    p1_change = Some(lp.trained_chara_id);
+                                                }
+                                            }
+                                        });
+                                    if let Some(p1) = &run.parents.parent_1 {
+                                        ui.add_space(6.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            for t in &p1.blue_tags {
+                                                color_pill(ui, t, Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
+                                            }
+                                            for t in &p1.pink_tags {
+                                                color_pill(ui, t, Color32::from_rgb(66, 26, 48), Color32::from_rgb(249, 168, 212));
+                                            }
+                                            for t in &p1.white_tags {
+                                                color_pill(ui, t, Color32::from_rgb(30, 41, 52), Color32::from_rgb(203, 213, 225));
+                                            }
+                                        });
+                                    }
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new("Подходящих ветеранов нет (проверьте trained_chara_data.json).")
+                                                .color(Color32::from_rgb(140, 159, 179)),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+
+                            // Rental Parent 2 (uma.moe) - collapsible to 1 best candidate
+                            card_box(&mut cols[1], |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("Перент 2 с uma.moe (Rental)").strong().size(15.0));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let btn_lbl = if self.slot_searching { "Поиск..." } else { "Подобрать на uma.moe" };
+                                        if btn_amber_enabled(ui, !self.slot_searching, btn_lbl).clicked() {
+                                            do_search_slot = true;
+                                        }
+                                    });
+                                });
+                                let bp = &run.parents.ideal_parent_2;
+                                ui.add(egui::Label::new(RichText::new(&bp.note).size(12.0).color(Color32::from_rgb(140, 159, 179))).wrap());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Синие: {}{}",
+                                            bp.needed_blue_priority,
+                                            if bp.recommended_parent_chars.is_empty() {
+                                                String::new()
+                                            } else {
+                                                format!(" · Топ Affinity: {}", bp.recommended_parent_chars.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
+                                            }
+                                        ))
+                                        .size(12.0),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add_space(4.0);
+                                egui::Frame::new()
+                                    .fill(Color32::from_rgb(9, 15, 21))
+                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(31, 46, 61)))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new("UQL для uma.moe").size(10.5).color(Color32::from_rgb(140, 159, 179)));
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if btn_copy_chip(ui, "Копировать UQL").clicked() {
+                                                    copy_req = Some((bp.uql_query.clone(), "UQL"));
+                                                }
+                                            });
+                                        });
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&bp.uql_query)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(167, 243, 208)),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&run.parents.search_status)
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(140, 159, 179)),
+                                    )
+                                    .wrap(),
+                                );
+
+                                let cands = &run.parents.uma_moe_candidates;
+                                if !cands.is_empty() {
+                                    let best_key = run
+                                        .parents
+                                        .selected_rental_parent_2
+                                        .as_ref()
+                                        .map(|x| x.candidate_key.as_str())
+                                        .unwrap_or(&cands[0].candidate_key);
+                                    let visible: Vec<&UmaMoeCandidate> = if self.rental_expanded {
+                                        cands.iter().collect()
+                                    } else {
+                                        vec![run.parents.selected_rental_parent_2.as_ref().unwrap_or(&cands[0])]
+                                    };
+
+                                    for c in visible {
+                                        let is_sel = c.candidate_key == best_key;
+                                        ui.add_space(6.0);
+                                        egui::Frame::new()
+                                            .fill(if is_sel { Color32::from_rgb(14, 30, 26) } else { Color32::from_rgb(14, 22, 29) })
+                                            .stroke(Stroke::new(
+                                                1.0_f32,
+                                                if is_sel { Color32::from_rgb(16, 185, 129) } else { Color32::from_rgb(31, 46, 61) },
+                                            ))
+                                            .corner_radius(CornerRadius::same(8))
+                                            .inner_margin(Margin::same(8))
+                                            .show(ui, |ui| {
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.label(RichText::new(&c.main_name).strong());
+                                                    ui.label(RichText::new(format!("({})", c.trainer_name)).color(Color32::from_rgb(140, 159, 179)));
+                                                    if c.is_following_friend {
+                                                        color_pill(ui, "✓ В друзьях", Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                                    }
+                                                    color_pill(
+                                                        ui,
+                                                        &format!("{} {}", c.affinity_symbol, c.combined_affinity),
+                                                        Color32::from_rgb(70, 48, 18),
+                                                        Color32::from_rgb(245, 158, 11),
+                                                    );
+                                                    if btn_copy_chip(ui, &format!("ID: {}", c.account_id)).clicked() {
+                                                        copy_req = Some((c.account_id.clone(), "Trainer ID"));
+                                                    }
+                                                    let sel_clicked = if is_sel {
+                                                        btn_primary(ui, "✓ Выбран").clicked()
+                                                    } else {
+                                                        btn_secondary(ui, "Выбрать").clicked()
+                                                    };
+                                                    if sel_clicked {
+                                                        p2_select = Some(c.candidate_key.clone());
+                                                    }
+                                                });
+                                                ui.horizontal_wrapped(|ui| {
+                                                    for t in &c.blue_tags {
+                                                        color_pill(ui, t, Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
+                                                    }
+                                                    for t in &c.pink_tags {
+                                                        color_pill(ui, t, Color32::from_rgb(66, 26, 48), Color32::from_rgb(249, 168, 212));
+                                                    }
+                                                    for t in &c.green_tags {
+                                                        color_pill(ui, t, Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                                    }
+                                                    for t in c.white_tags.iter().take(5) {
+                                                        color_pill(ui, t, Color32::from_rgb(30, 41, 52), Color32::from_rgb(203, 213, 225));
+                                                    }
+                                                });
+                                                let fol = if c.follower_num >= 0 { c.follower_num.to_string() } else { "?".to_string() };
+                                                ui.label(
+                                                    RichText::new(format!("G1 Wins: {} · White sparks: {} · Followers: {}", c.win_count, c.white_count, fol))
+                                                        .size(11.0)
+                                                        .color(Color32::from_rgb(140, 159, 179)),
+                                                );
+                                            });
+                                    }
+                                    if cands.len() > 1 {
+                                        ui.add_space(6.0);
+                                        let lbl = if self.rental_expanded {
+                                            "▲ Свернуть до лучшего".to_string()
+                                        } else {
+                                            format!("▼ Показать всех кандидатов (ещё {})", cands.len() - 1)
+                                        };
+                                        if btn_secondary(ui, &lbl).clicked() {
+                                            self.rental_expanded = !self.rental_expanded;
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if close_modal {
+            self.modal_slot_key = None;
+        }
+        if let Some((sid, force_open)) = clicked_skill {
+            if sid > 0 {
+                if !force_open && self.selected_skill_id == Some(sid) {
+                    self.selected_skill_id = None;
+                } else {
+                    self.selected_skill_id = Some(sid);
+                }
+            }
+        }
+        if let Some((txt, lbl)) = copy_req {
+            self.copy_with_toast(ctx, &txt, lbl);
+        }
+        if let Some(p1_id) = p1_change {
+            self.core.config.selected_local_parent1.insert(slot_key.to_string(), p1_id);
+            self.core.save_config();
+            self.core.recalculate_plan();
+        }
+        if let Some(p2_key) = p2_select {
+            self.core.config.selected_rental_parent2.insert(slot_key.to_string(), p2_key);
+            self.core.save_config();
+            self.core.recalculate_plan();
+        }
+        if do_search_slot && !self.slot_searching {
+            self.slot_searching = true;
+            let umamoe = Arc::clone(&self.core.umamoe);
+            let master = Arc::clone(&self.core.master);
+            let api_key = self.core.config.uma_moe_api_key.clone();
+            let friend_ids: HashSet<i64> = self.core.account.friend_viewer_ids.iter().copied().collect();
+            let tx = self.bg_tx.clone();
+            let run_clone = run.clone();
+            let sk_clone = slot_key.to_string();
+            thread::spawn(move || {
+                let (cands, msg) = umamoe.search_rental_parents_for_runner(&master, &run_clone, &api_key, &friend_ids);
+                let _ = tx.send(BgMsg::SlotSearched { slot_key: sk_clone, cands, msg });
+            });
+        }
+        if let Some(sc_id) = do_search_borrow {
+            self.borrow_searching = true;
+            self.borrow_search_sc_id = sc_id;
+            let umamoe = Arc::clone(&self.core.umamoe);
+            let api_key = self.core.config.uma_moe_api_key.clone();
+            let acc = self.core.account.clone();
+            let tx = self.bg_tx.clone();
+            thread::spawn(move || {
+                let (holders, msg) = umamoe.search_support_borrow_holders(sc_id, &api_key, &acc);
+                let _ = tx.send(BgMsg::SupportSearched { sc_id, holders, msg });
+            });
+        }
+    }
+
+    fn render_current_tab(&self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Лучший состав из готовых ветеранов (trained_chara_data.json)").strong().size(16.0));
+        ui.label(
+            RichText::new("Собран с учётом 15 уникальных персонажей, разнообразия стилей и запаса Stamina.")
+                .size(12.0)
+                .color(Color32::from_rgb(140, 159, 179)),
+        );
+        ui.add_space(10.0);
+
+        for cat in &self.core.plan.current_team.categories {
+            card_box(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(&cat.category_name_ru).strong().size(15.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new(format!("Сумма: {}", fmt_num(cat.total_category_score))).strong().color(Color32::from_rgb(245, 158, 11)));
+                    });
+                });
+                ui.separator();
+                ui.columns(cat.runners.len().max(1), |cols| {
+                    for (idx, run) in cat.runners.iter().enumerate() {
+                        let ui = &mut cols[idx];
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(14, 22, 29))
+                            .stroke(Stroke::new(1.0_f32, if run.is_ace { Color32::from_rgb(245, 158, 11) } else { Color32::from_rgb(31, 46, 61) }))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(&run.name).strong());
+                                    if run.is_ace {
+                                        color_pill(ui, "ACE", Color32::from_rgb(70, 48, 18), Color32::from_rgb(251, 191, 36));
+                                    }
+                                    color_pill(ui, &run.style_name, Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
+                                });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Оценка: {} · Скиллы: {} · Wit-шанс {}% (~{} проков) · TT: {}",
+                                            run.rank_score,
+                                            run.skill_count,
+                                            run.score_breakdown.projected_wit_proc_pct,
+                                            run.score_breakdown.expected_skill_procs,
+                                            fmt_num(run.estimated_tt_score)
+                                        ))
+                                        .size(11.5),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Spd {} · Sta {} · Pow {} · Gut {} · Wit {}",
+                                            run.speed, run.stamina, run.power, run.guts, run.wiz
+                                        ))
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(203, 213, 225)),
+                                    )
+                                    .wrap(),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(format!(
+                                            "Апт: {}/{}/{}{}",
+                                            run.surface_apt,
+                                            run.distance_apt,
+                                            run.style_apt,
+                                            if run.warnings.is_empty() { String::new() } else { format!(" · {}", run.warnings) }
+                                        ))
+                                        .size(11.5)
+                                        .color(if run.warnings.is_empty() { Color32::from_rgb(140, 159, 179) } else { Color32::from_rgb(252, 211, 77) }),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    }
+                });
+            });
+            ui.add_space(8.0);
+        }
+
+        ui.add_space(12.0);
+        ui.label(RichText::new("Приоритет прокачки (кого перетренировать первым)").strong().size(15.5));
+        ui.add_space(6.0);
+        card_box(ui, |ui| {
+            egui::ScrollArea::horizontal().id_salt("upgrade_scroll").show(ui, |ui| {
+                egui::Grid::new("upgrade_grid")
+                    .striped(true)
+                    .max_col_width(360.0)
+                    .spacing([14.0, 6.0])
+                    .show(ui, |ui| {
+                        for h in ["#", "Категория", "Текущий ветеран", "План (кого качать)", "Прирост", "Рекомендация"] {
+                            ui.label(RichText::new(h).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                        }
+                        ui.end_row();
+                        for u in &self.core.plan.upgrade_priorities {
+                            ui.label(u.priority_rank.to_string());
+                            ui.label(&u.category_name);
+                            ui.label(&u.current_name);
+                            ui.label(RichText::new(&u.planned_name).strong());
+                            let col = if u.gain >= 0.0 { Color32::from_rgb(110, 231, 183) } else { Color32::from_rgb(252, 165, 165) };
+                            ui.label(RichText::new(format!("{}{}", if u.gain >= 0.0 { "+" } else { "" }, u.gain.round() as i32)).strong().color(col));
+                            ui.add(egui::Label::new(RichText::new(&u.action_summary).size(12.0)).wrap());
+                            ui.end_row();
+                        }
+                    });
+            });
+        });
+    }
+
+    fn render_friends_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let s = self.core.plan.friend_audit_summary.clone();
+        ui.horizontal_wrapped(|ui| {
+            stat_card(ui, "Подписок (Following)", &s.total_following.to_string(), Color32::WHITE, None);
+            stat_card(ui, "Ключевые", &s.keep_essential.to_string(), Color32::from_rgb(16, 185, 129), None);
+            stat_card(ui, "Полезные", &s.keep_useful.to_string(), Color32::WHITE, None);
+            stat_card(ui, "Дубликаты", &s.duplicate_count.to_string(), Color32::from_rgb(245, 158, 11), None);
+            stat_card(ui, "Не актуальны (на удаление)", &s.outdated_count.to_string(), Color32::from_rgb(252, 165, 165), None);
+        });
+
+        ui.add_space(10.0);
+        ui.horizontal_wrapped(|ui| {
+            for (code, label, cnt) in [
+                ("all", "Все", s.total_following),
+                ("outdated", "Не актуальны", s.outdated_count),
+                ("duplicate", "Дубликаты", s.duplicate_count),
+                ("keep_useful", "Полезные", s.keep_useful),
+                ("keep_essential", "Ключевые", s.keep_essential),
+            ] {
+                let active = self.friend_filter == code;
+                if tab_pill_btn(ui, &format!("{} ({})", label, cnt), active).clicked() {
+                    self.friend_filter = code.to_string();
+                }
+            }
+            if btn_amber_enabled(ui, !self.enrich_running, "Уточнить ветки друзей (uma.moe)").clicked() {
+                self.start_friend_enrichment();
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.friend_search)
+                    .desired_width(250.0)
+                    .hint_text("Поиск по тренеру, карте, перенту..."),
+            );
+        });
+
+        if self.enrich_running {
+            ui.add_space(6.0);
+            let frac = if self.enrich_total > 0 { (self.enrich_done as f32) / (self.enrich_total as f32) } else { 0.0 };
+            ui.add(egui::ProgressBar::new(frac).text(&self.enrich_msg));
+        }
+
+        ui.add_space(8.0);
+        let q = self.friend_search.trim().to_lowercase();
+        let mut copy_req: Option<String> = None;
+
+        card_box(ui, |ui| {
+            egui::ScrollArea::horizontal().id_salt("friends_scroll").show(ui, |ui| {
+                egui::Grid::new("friends_grid")
+                    .striped(true)
+                    .max_col_width(300.0)
+                    .spacing([14.0, 8.0])
+                    .show(ui, |ui| {
+                        for h in ["Тренер / Статус", "Карта поддержки", "Перент (искрами)", "Польза для плана TT", "Вердикт"] {
+                            ui.label(RichText::new(h).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                        }
+                        ui.end_row();
+                        for f in &self.core.plan.friend_audit {
+                            if self.friend_filter != "all" && f.verdict != self.friend_filter {
+                                continue;
+                            }
+                            if !q.is_empty() {
+                                let hay = format!(
+                                    "{} {} {} {} {} {} {}",
+                                    f.name,
+                                    f.viewer_id,
+                                    f.support_card_name,
+                                    f.parent_name,
+                                    f.parent_blue_tags.join(" "),
+                                    f.parent_pink_tags.join(" "),
+                                    f.verdict_reason
+                                )
+                                .to_lowercase();
+                                if !hay.contains(&q) {
+                                    continue;
+                                }
+                            }
+
+                            ui.vertical(|ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&f.name).strong());
+                                    color_pill(
+                                        ui,
+                                        &f.friend_state_label,
+                                        if f.friend_state == 3 { Color32::from_rgb(18, 58, 46) } else { Color32::from_rgb(30, 41, 52) },
+                                        if f.friend_state == 3 { Color32::from_rgb(110, 231, 183) } else { Color32::WHITE },
+                                    );
+                                });
+                                if btn_copy_chip(ui, &format!("ID: {}", f.viewer_id)).clicked() {
+                                    copy_req = Some(f.viewer_id.to_string());
+                                }
+                                ui.label(
+                                    RichText::new(format!("Вход: {} ({} дн.)", f.last_login_time, f.days_since_login))
+                                        .size(11.0)
+                                        .color(Color32::from_rgb(140, 159, 179)),
+                                );
+                            });
+
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(&f.support_card_name).strong().size(12.0));
+                                    color_pill(ui, &format!("{} LB{}", f.support_rarity, f.support_lb), Color32::from_rgb(30, 41, 52), Color32::WHITE);
+                                });
+                                ui.add(egui::Label::new(RichText::new(&f.support_note).size(11.5).color(Color32::from_rgb(140, 159, 179))).wrap());
+                            });
+
+                            ui.vertical(|ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(&f.parent_name).strong().size(12.0));
+                                    if f.is_enriched {
+                                        color_pill(ui, "полная ветка", Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    for t in &f.parent_blue_tags {
+                                        color_pill(ui, t, Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
+                                    }
+                                    for t in &f.parent_pink_tags {
+                                        color_pill(ui, t, Color32::from_rgb(66, 26, 48), Color32::from_rgb(249, 168, 212));
+                                    }
+                                    color_pill(ui, &format!("White: {}", f.parent_white_count), Color32::from_rgb(30, 41, 52), Color32::from_rgb(203, 213, 225));
+                                });
+                                ui.add(egui::Label::new(RichText::new(&f.parent_note).size(11.5).color(Color32::from_rgb(140, 159, 179))).wrap());
+                            });
+
+                            ui.vertical(|ui| {
+                                if f.used_in_slots.is_empty() {
+                                    ui.label(RichText::new("Не задействован в плане").size(11.5).color(Color32::from_rgb(140, 159, 179)));
+                                } else {
+                                    for sl in &f.used_in_slots {
+                                        ui.label(RichText::new(format!("• {}", sl)).size(11.5).color(Color32::from_rgb(110, 231, 183)));
+                                    }
+                                }
+                            });
+
+                            ui.vertical(|ui| {
+                                let (vbg, vfg) = match f.verdict.as_str() {
+                                    "outdated" => (Color32::from_rgb(76, 26, 26), Color32::from_rgb(252, 165, 165)),
+                                    "duplicate" => (Color32::from_rgb(70, 48, 18), Color32::from_rgb(252, 211, 77)),
+                                    "keep_essential" => (Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183)),
+                                    _ => (Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252)),
+                                };
+                                color_pill(ui, &f.verdict_label_ru, vbg, vfg);
+                                ui.add(egui::Label::new(RichText::new(&f.verdict_reason).size(11.5).color(Color32::from_rgb(140, 159, 179))).wrap());
+                            });
+                            ui.end_row();
+                        }
+                    });
+            });
+        });
+
+        if let Some(vid) = copy_req {
+            self.copy_with_toast(ctx, &vid, "Trainer ID");
+        }
+    }
+
+    fn render_account_tab(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if tab_pill_btn(
+                ui,
+                &format!("Персонажи ({})", self.core.account.owned_cards.len()),
+                self.acc_subtab == AccountSubTab::Cards,
+            )
+            .clicked()
+            {
+                self.acc_subtab = AccountSubTab::Cards;
+            }
+            if tab_pill_btn(
+                ui,
+                &format!("Карты поддержки ({})", self.core.account.owned_supports.len()),
+                self.acc_subtab == AccountSubTab::Supports,
+            )
+            .clicked()
+            {
+                self.acc_subtab = AccountSubTab::Supports;
+            }
+            if tab_pill_btn(
+                ui,
+                &format!("Перенты / Ветераны ({})", self.core.account.veterans.len()),
+                self.acc_subtab == AccountSubTab::Veterans,
+            )
+            .clicked()
+            {
+                self.acc_subtab = AccountSubTab::Veterans;
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.acc_search)
+                    .desired_width(250.0)
+                    .hint_text("Поиск по имени, типу, искрам..."),
+            );
+        });
+        ui.add_space(8.0);
+        let q = self.acc_search.trim().to_lowercase();
+
+        card_box(ui, |ui| match self.acc_subtab {
+            AccountSubTab::Cards => {
+                egui::ScrollArea::horizontal().id_salt("acc_cards_scroll").show(ui, |ui| {
+                    egui::Grid::new("acc_cards_grid").striped(true).spacing([12.0, 5.0]).show(ui, |ui| {
+                        for h in ["Персонаж", "★", "Пот.", "Turf", "Dirt", "Short", "Mile", "Med", "Long", "Front", "Pace", "Late", "End"] {
+                            ui.label(RichText::new(h).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                        }
+                        ui.end_row();
+                        for c in &self.core.account.owned_cards {
+                            if !q.is_empty() && !c.name.to_lowercase().contains(&q) {
+                                continue;
+                            }
+                            ui.label(RichText::new(&c.name).strong());
+                            ui.label(format!("{}★", c.rarity));
+                            ui.label(format!("Lv{}", c.talent_level));
+                            if let Some(m) = &c.master {
+                                for rank in [
+                                    m.proper_turf, m.proper_dirt, m.proper_short, m.proper_mile, m.proper_medium, m.proper_long,
+                                    m.proper_front, m.proper_pace, m.proper_late, m.proper_end,
+                                ] {
+                                    let l = aptitude_letter(rank);
+                                    ui.label(RichText::new(l).strong().color(apt_color(l)));
+                                }
+                            } else {
+                                for _ in 0..10 {
+                                    ui.label("?");
+                                }
+                            }
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+            AccountSubTab::Supports => {
+                egui::ScrollArea::horizontal().id_salt("acc_sups_scroll").show(ui, |ui| {
+                    egui::Grid::new("acc_sups_grid").striped(true).spacing([12.0, 5.0]).show(ui, |ui| {
+                        for h in ["Карта поддержки", "Тип", "Редкость", "LB", "Ур.", "Рейтинг", "Friend%", "TrainEff%", "Spec", "Race%"] {
+                            ui.label(RichText::new(h).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                        }
+                        ui.end_row();
+                        for s in &self.core.account.owned_supports {
+                            if !q.is_empty()
+                                && !s.master.full_name.to_lowercase().contains(&q)
+                                && !s.master.type_name().to_lowercase().contains(&q)
+                            {
+                                continue;
+                            }
+                            ui.label(RichText::new(&s.master.full_name).strong());
+                            ui.label(s.master.type_name());
+                            ui.label(rarity_label(s.master.rarity));
+                            ui.label(format!("LB{}", s.limit_break));
+                            ui.label(format!("{}/{}", s.level, s.max_level));
+                            ui.label(RichText::new(format!("{}", s.general_score)).strong());
+                            ui.label(format!("{}%", s.stats.friendship_bonus as i32));
+                            ui.label(format!("{}%", s.stats.training_eff as i32));
+                            ui.label(format!("{}", s.stats.specialty_priority as i32));
+                            ui.label(format!("{}%", s.stats.race_bonus as i32));
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+            AccountSubTab::Veterans => {
+                egui::ScrollArea::horizontal().id_salt("acc_vets_scroll").show(ui, |ui| {
+                    egui::Grid::new("acc_vets_grid").striped(true).spacing([12.0, 5.0]).show(ui, |ui| {
+                        for h in ["Ветеран", "Оценка", "Spd / Sta / Pow / Gut / Wit", "Синие искры", "Розовые искры", "Белые ★"] {
+                            ui.label(RichText::new(h).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                        }
+                        ui.end_row();
+                        for v in &self.core.account.veterans {
+                            if !q.is_empty()
+                                && !v.name.to_lowercase().contains(&q)
+                                && !v.lineage_blue_stars.keys().any(|k| k.to_lowercase().contains(&q))
+                                && !v.lineage_pink_stars.keys().any(|k| k.to_lowercase().contains(&q))
+                            {
+                                continue;
+                            }
+                            ui.label(RichText::new(&v.name).strong());
+                            ui.label(v.rank_score.to_string());
+                            ui.label(format!("{}/{}/{}/{}/{}", v.speed, v.stamina, v.power, v.guts, v.wiz));
+                            ui.horizontal_wrapped(|ui| {
+                                for (k, val) in &v.lineage_blue_stars {
+                                    color_pill(ui, &format!("{} {}★", k, val), Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                for (k, val) in &v.lineage_pink_stars {
+                                    color_pill(ui, &format!("{} {}★", k, val), Color32::from_rgb(66, 26, 48), Color32::from_rgb(249, 168, 212));
+                                }
+                            });
+                            ui.label(format!("{}★", v.white_stars_total));
+                            ui.end_row();
+                        }
+                    });
+                });
+            }
+        });
+    }
+
+    fn render_dump_tab(&mut self, ui: &mut egui::Ui, ds: &DumpStatusDto) {
+        ui.columns(2, |cols| {
+            card_box(&mut cols[0], |ui| {
+                ui.label(RichText::new("Управление umadump").strong().size(16.0));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Запустите UmamusumePrettyDerby.exe, войдите в игру, затем нажмите кнопку ниже — программа считает данные прямо из памяти через встроенный umadump.exe (в фоне без окна терминала) и автоматически пересчитает команду.")
+                            .size(12.0)
+                            .color(Color32::from_rgb(140, 159, 179)),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+                ui.add(
+                    egui::Label::new(format!(
+                        "umadump.exe: {}",
+                        if ds.exe_found { &ds.exe_path } else { "Не найден" }
+                    ))
+                    .wrap(),
+                );
+                ui.add(egui::Label::new(format!("Папка вывода: {}", ds.output_dir)).wrap());
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if btn_primary_enabled(ui, !ds.is_running && ds.exe_found, "Сделать дамп сейчас (once)").clicked() {
+                        self.trigger_dump("once");
+                    }
+                    if btn_amber_enabled(ui, !ds.is_running && ds.exe_found, "Фоновый режим (daemon)").clicked() {
+                        self.trigger_dump("daemon");
+                    }
+                    if btn_danger_enabled(ui, ds.is_running, "Остановить").clicked() {
+                        self.dump_status_cache = None;
+                        match self.core.dumper.stop() {
+                            Ok(m) | Err(m) => self.show_toast(m),
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.dump_verbose, "Подробный лог (--verbose)");
+                ui.horizontal(|ui| {
+                    ui.label("global-metadata.dat (опц.):");
+                    ui.add(egui::TextEdit::singleline(&mut self.dump_meta_path).desired_width(ui.available_width()));
+                });
+                ui.add_space(10.0);
+                ui.label(RichText::new("Файлы дампа").strong());
+                egui::Grid::new("dump_files_grid").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
+                    for (fname, ts) in &ds.file_timestamps {
+                        ui.monospace(fname);
+                        ui.label(ts);
+                        ui.end_row();
+                    }
+                });
+            });
+
+            card_box(&mut cols[1], |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Лог umadump").strong().size(16.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let txt = if ds.is_running {
+                            format!("Выполняется ({})...", ds.mode)
+                        } else {
+                            format!("Готов (код: {})", ds.exit_code)
+                        };
+                        status_pill(ui, &txt, !ds.is_running);
+                    });
+                });
+                ui.separator();
+                egui::Frame::new()
+                    .fill(Color32::from_rgb(7, 11, 15))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(31, 46, 61)))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(430.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                let log_str = ds.logs.join("\n");
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(if log_str.is_empty() { "Ожидание запуска..." } else { &log_str })
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(167, 243, 208)),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    });
+            });
+        });
+    }
+
+    fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
+        let mut restore_chara: Option<i32> = None;
+        let mut test_key = false;
+        let mut save_cfg = false;
+
+        ui.columns(2, |cols| {
+            card_box(&mut cols[0], |ui| {
+                ui.label(RichText::new("Подключение к uma.moe (подбор 2-го перента)").strong().size(15.5));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Для живого поиска перентов и доноров карт через API uma.moe/api/v3/search нужен бесплатный API-ключ:")
+                            .size(12.0)
+                            .color(Color32::from_rgb(140, 159, 179)),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                ui.label("uma.moe X-API-Key:");
+                ui.horizontal(|ui| {
+                    ui.add(egui::TextEdit::singleline(&mut self.cfg_apikey).password(true).desired_width(340.0));
+                    if btn_secondary(ui, "Проверить ключ").clicked() {
+                        test_key = true;
+                    }
+                });
+                if !self.key_test_msg.is_empty() {
+                    let col = match self.key_test_ok {
+                        Some(true) => Color32::from_rgb(110, 231, 183),
+                        Some(false) => Color32::from_rgb(252, 165, 165),
+                        None => Color32::WHITE,
+                    };
+                    ui.add(egui::Label::new(RichText::new(&self.key_test_msg).color(col).size(12.0)).wrap());
+                }
+
+                ui.add_space(14.0);
+                ui.label(RichText::new("Пути к файлам").strong().size(15.5));
+                ui.add_space(4.0);
+                ui.label("Путь к master.mdb (пусто для автопоиска Steam):");
+                ui.add(egui::TextEdit::singleline(&mut self.cfg_master).desired_width(ui.available_width()));
+                ui.add_space(4.0);
+                ui.label("Папка с JSON-файлами umadump:");
+                ui.add(egui::TextEdit::singleline(&mut self.cfg_umadump_dir).desired_width(ui.available_width()));
+                ui.add_space(4.0);
+                ui.label("Путь к umadump.exe:");
+                ui.add(egui::TextEdit::singleline(&mut self.cfg_umadump_exe).desired_width(ui.available_width()));
+            });
+
+            card_box(&mut cols[1], |ui| {
+                ui.label(RichText::new("Параметры оптимизатора Team Trials").strong().size(15.5));
+                ui.add_space(6.0);
+                ui.checkbox(&mut self.cfg_allow_apt, "Разрешать персонажей с аптитудой B / C (если исправимо перентами до A)");
+                ui.checkbox(&mut self.cfg_diversity, "Предпочитать разные стили бега внутри категории (3 разных стиля = макс. бонусы позиционирования)");
+                ui.add_space(8.0);
+                ui.label("Режим выбора сценария тренировки:");
+                let scen_opts = [
+                    ("auto", "Авто (лучший сценарий на каждую дистанцию — рекомендуется)"),
+                    ("5", "Только Grand Masters"),
+                    ("3", "Только Our Grand Concert"),
+                    ("4", "Только Trackblazer"),
+                    ("2", "Только Unity Cup"),
+                    ("1", "Только URA Finale"),
+                ];
+                let cur_lbl = scen_opts
+                    .iter()
+                    .find(|(v, _)| *v == self.cfg_scenario_mode)
+                    .map(|(_, l)| *l)
+                    .unwrap_or(scen_opts[0].1);
+                egui::ComboBox::from_id_salt("cfg_scen_combo")
+                    .selected_text(cur_lbl)
+                    .truncate()
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for (val, lbl) in scen_opts {
+                            ui.selectable_value(&mut self.cfg_scenario_mode, val.to_string(), lbl);
+                        }
+                    });
+
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if btn_primary(ui, "Сохранить настройки и пересчитать").clicked() {
+                        save_cfg = true;
+                    }
+                    if !self.cfg_save_msg.is_empty() {
+                        ui.label(RichText::new(&self.cfg_save_msg).color(Color32::from_rgb(110, 231, 183)));
+                    }
+                });
+
+                ui.add_space(16.0);
+                ui.label(RichText::new("Исключённые персонажи").strong().size(15.0));
+                if self.core.config.excluded_chara_ids.is_empty() {
+                    ui.label(RichText::new("Нет исключённых персонажей.").color(Color32::from_rgb(140, 159, 179)));
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for &cid in &self.core.config.excluded_chara_ids {
+                            if btn_secondary(ui, &format!("↺ {} (#{} — вернуть)", self.core.master.get_chara_name(cid), cid)).clicked() {
+                                restore_chara = Some(cid);
+                            }
+                        }
+                    });
+                }
+            });
+        });
+
+        if test_key {
+            self.key_test_ok = None;
+            self.key_test_msg = "Проверка...".to_string();
+            let umamoe = Arc::clone(&self.core.umamoe);
+            let key = self.cfg_apikey.trim().to_string();
+            let tx = self.bg_tx.clone();
+            thread::spawn(move || {
+                let (ok, msg) = umamoe.test_api_key(&key);
+                let _ = tx.send(BgMsg::KeyTested { ok, msg });
+            });
+        }
+        if save_cfg {
+            let paths_changed = self.core.config.master_db_path != self.cfg_master.trim()
+                || self.core.config.umadump_dir != self.cfg_umadump_dir.trim()
+                || self.core.config.umadump_exe_path != self.cfg_umadump_exe.trim();
+            self.core.config.uma_moe_api_key = self.cfg_apikey.trim().to_string();
+            self.core.config.master_db_path = self.cfg_master.trim().to_string();
+            self.core.config.umadump_dir = self.cfg_umadump_dir.trim().to_string();
+            self.core.config.umadump_exe_path = self.cfg_umadump_exe.trim().to_string();
+            self.core.config.allow_aptitude_upgrade = self.cfg_allow_apt;
+            self.core.config.prefer_style_diversity = self.cfg_diversity;
+            self.core.config.scenario_mode = self.cfg_scenario_mode.clone();
+            self.core.save_config();
+            self.core.reload_data(paths_changed);
+            self.cfg_save_msg = "Сохранено!".to_string();
+            self.show_toast("Настройки сохранены");
+        }
+        if let Some(cid) = restore_chara {
+            self.core.config.excluded_chara_ids.retain(|&x| x != cid);
+            self.core.save_config();
+            self.core.recalculate_plan();
+        }
+    }
+
+    fn find_runner(&self, slot_key: &str) -> Option<&RunnerPlan> {
+        for cp in &self.core.plan.categories {
+            for r in &cp.runners {
+                if r.slot_key == slot_key {
+                    return Some(r);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn scenario_label(sid: i32, fallback: &str) -> &str {
+    match sid {
+        1 => "URA Finale",
+        2 => "Unity Cup",
+        3 => "Our Grand Concert",
+        4 => "Trackblazer",
+        5 => "Grand Masters",
+        _ => if fallback.is_empty() { "Grand Masters" } else { fallback },
+    }
+}
+
+const UV_FULL: egui::Rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+
+fn paint_text_pill(
+    ui: &mut egui::Ui,
+    text: RichText,
+    bg: Color32,
+    stroke: Stroke,
+    corner_r: u8,
+    pad_x: f32,
+    pad_y: f32,
+) -> egui::Response {
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let size = Vec2::new(galley.size().x + pad_x * 2.0, galley.size().y + pad_y * 2.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(rect, CornerRadius::same(corner_r), bg, stroke, egui::StrokeKind::Inside);
+        ui.painter()
+            .galley(rect.min + Vec2::new(pad_x, pad_y), galley, Color32::WHITE);
+    }
+    resp
+}
+
+fn render_scenario_badge(ui: &mut egui::Ui, sid: i32, fallback: &str) {
+    let bg = match sid {
+        1 => Color32::from_rgb(46, 139, 60),
+        2 => Color32::from_rgb(29, 116, 216),
+        3 => Color32::from_rgb(124, 58, 237),
+        4 => Color32::from_rgb(201, 42, 42),
+        _ => Color32::from_rgb(194, 65, 12),
+    };
+    paint_text_pill(
+        ui,
+        RichText::new(scenario_label(sid, fallback)).strong().size(11.0).color(Color32::WHITE),
+        bg,
+        Stroke::NONE,
+        6,
+        7.0,
+        2.5,
+    );
+}
+
+fn status_pill(ui: &mut egui::Ui, text: &str, ok: bool) {
+    let (bg, fg, brd) = if ok {
+        (
+            Color32::from_rgba_unmultiplied(16, 185, 129, 32),
+            Color32::from_rgb(110, 231, 183),
+            Color32::from_rgba_unmultiplied(16, 185, 129, 110),
+        )
+    } else {
+        (
+            Color32::from_rgba_unmultiplied(245, 158, 11, 32),
+            Color32::from_rgb(252, 211, 77),
+            Color32::from_rgba_unmultiplied(245, 158, 11, 110),
+        )
+    };
+    paint_text_pill(
+        ui,
+        RichText::new(text).size(11.5).strong().color(fg),
+        bg,
+        Stroke::new(1.0_f32, brd),
+        12,
+        10.0,
+        4.0,
+    );
+}
+
+fn color_pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
+    paint_text_pill(
+        ui,
+        RichText::new(text).strong().size(11.0).color(fg),
+        bg,
+        Stroke::NONE,
+        6,
+        7.0,
+        2.5,
+    );
+}
+
+fn card_box(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(18, 27, 35))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(31, 46, 61)))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(14))
+        .show(ui, add_contents);
+}
+
+fn stat_card(ui: &mut egui::Ui, label: &str, value: &str, color: Color32, sub: Option<&str>) {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(18, 27, 35))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(31, 46, 61)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_min_width(190.0);
+            ui.label(RichText::new(label).size(11.5).color(Color32::from_rgb(140, 159, 179)));
+            ui.label(RichText::new(value).strong().size(20.0).color(color));
+            if let Some(s) = sub {
+                ui.label(RichText::new(s).size(11.0).color(Color32::from_rgb(140, 159, 179)));
+            }
+        });
+}
+
+fn apt_chip(ui: &mut egui::Ui, label: &str, letter: &str, active: bool) {
+    let lbl_galley = egui::WidgetText::from(RichText::new(label).size(11.5).color(Color32::from_rgb(140, 159, 179))).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let let_galley = egui::WidgetText::from(RichText::new(letter).strong().size(12.5).color(apt_color(letter))).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Body,
+    );
+    let pad_x = 7.0_f32;
+    let pad_y = 3.0_f32;
+    let gap = 4.0_f32;
+    let max_h = lbl_galley.size().y.max(let_galley.size().y);
+    let total = Vec2::new(lbl_galley.size().x + gap + let_galley.size().x + pad_x * 2.0, max_h + pad_y * 2.0);
+    let (rect, _) = ui.allocate_exact_size(total, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let bg = if active { Color32::from_rgba_unmultiplied(16, 185, 129, 30) } else { Color32::from_rgb(13, 20, 27) };
+        let brd = if active { Color32::from_rgb(16, 185, 129) } else { Color32::from_rgb(31, 46, 61) };
+        ui.painter().rect(rect, CornerRadius::same(6), bg, Stroke::new(1.0_f32, brd), egui::StrokeKind::Inside);
+        let y_lbl = rect.center().y - lbl_galley.size().y * 0.5;
+        let y_let = rect.center().y - let_galley.size().y * 0.5;
+        let lbl_x = rect.left() + pad_x;
+        let let_x = lbl_x + lbl_galley.size().x + gap;
+        ui.painter().galley(egui::pos2(lbl_x, y_lbl), lbl_galley, Color32::WHITE);
+        ui.painter().galley(egui::pos2(let_x, y_let), let_galley, Color32::WHITE);
+    }
+}
+
+fn apt_color(letter: &str) -> Color32 {
+    match letter {
+        "S" => Color32::from_rgb(251, 191, 36),
+        "A" => Color32::from_rgb(251, 113, 133),
+        "B" => Color32::from_rgb(244, 114, 182),
+        "C" => Color32::from_rgb(52, 211, 153),
+        "D" => Color32::from_rgb(96, 165, 250),
+        _ => Color32::from_rgb(100, 116, 139),
+    }
+}
+
+fn support_type_color(t: &str) -> Color32 {
+    match t {
+        "Speed" => Color32::from_rgb(14, 165, 233),
+        "Stamina" => Color32::from_rgb(239, 68, 68),
+        "Power" => Color32::from_rgb(245, 158, 11),
+        "Guts" => Color32::from_rgb(236, 72, 153),
+        "Wit" => Color32::from_rgb(16, 185, 129),
+        "Pal" => Color32::from_rgb(139, 92, 246),
+        "Group" => Color32::from_rgb(20, 184, 166),
+        _ => Color32::from_rgb(71, 85, 105),
+    }
+}
+
+fn render_stat_bar(ui: &mut egui::Ui, label: &str, proj: i32, target: i32, cap: i32) {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(13, 20, 27))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(31, 46, 61)))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(8, 6))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(label).strong().size(11.5));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(proj.to_string()).strong().size(12.5).color(Color32::from_rgb(251, 191, 36)));
+                });
+            });
+            ui.label(RichText::new(format!("цель {} · кап {}", target, cap)).size(10.0).color(Color32::from_rgb(140, 159, 179)));
+            let frac = ((proj as f32) / (cap.max(1) as f32)).clamp(0.0, 1.0);
+            ui.add(egui::ProgressBar::new(frac).desired_height(5.0).fill(Color32::from_rgb(16, 185, 129)));
+        });
+}
+
+fn bd_cell(ui: &mut egui::Ui, label: &str, val: &str, accent: bool) {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(9, 15, 20))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 42, 54)))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 5))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).size(10.5).color(Color32::from_rgb(140, 159, 179)));
+            ui.label(RichText::new(val).strong().size(12.5).color(if accent {
+                Color32::from_rgb(245, 158, 11)
+            } else {
+                Color32::WHITE
+            }));
+        });
+}
+
+fn find_skill_in_runner<'a>(run: &'a RunnerPlan, sid: i32) -> Option<&'a RecommendedSkillItem> {
+    if let Some(sk) = run.recommended_skills.iter().find(|s| s.skill_id == sid) {
+        return Some(sk);
+    }
+    for dc in &run.deck.cards {
+        if let Some(sk) = dc.key_skill_tiers.iter().find(|s| s.skill_id == sid) {
+            return Some(sk);
+        }
+    }
+    run.awakening_unlock_items.iter().find(|s| s.skill_id == sid)
+}
+
+fn placeholder_box(ui: &mut egui::Ui, size: Vec2) {
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(6),
+        Color32::from_rgb(18, 28, 38),
+        Stroke::new(1.0_f32, Color32::from_rgb(33, 49, 64)),
+        egui::StrokeKind::Middle,
+    );
+}
+
+fn btn_primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    btn_primary_enabled(ui, true, text)
+}
+
+fn btn_primary_enabled(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(6, 33, 25)))
+        .fill(Color32::from_rgb(16, 185, 129))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 211, 153)))
+        .corner_radius(CornerRadius::same(7));
+    ui.add_enabled(enabled, btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn btn_amber_enabled(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(28, 20, 4)))
+        .fill(Color32::from_rgb(245, 158, 11))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(251, 191, 36)))
+        .corner_radius(CornerRadius::same(7));
+    ui.add_enabled(enabled, btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn btn_secondary(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(text).color(Color32::from_rgb(226, 232, 240)))
+        .fill(Color32::from_rgb(24, 38, 52))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 66, 86)))
+        .corner_radius(CornerRadius::same(7));
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn btn_danger(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(254, 202, 202)))
+        .fill(Color32::from_rgb(69, 26, 26))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(185, 28, 28)))
+        .corner_radius(CornerRadius::same(7));
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn btn_danger_enabled(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(text).strong().color(Color32::WHITE))
+        .fill(Color32::from_rgb(220, 38, 38))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(248, 113, 113)))
+        .corner_radius(CornerRadius::same(7));
+    ui.add_enabled(enabled, btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn btn_copy_chip(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(text).monospace().size(11.0).color(Color32::from_rgb(147, 197, 253)))
+        .fill(Color32::from_rgb(19, 34, 48))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(43, 68, 92)))
+        .corner_radius(CornerRadius::same(6))
+        .min_size(Vec2::new(0.0, 22.0));
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn tab_pill_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let (fg, bg, brd) = if active {
+        (
+            Color32::from_rgb(110, 231, 183),
+            Color32::from_rgb(18, 41, 38),
+            Color32::from_rgb(16, 185, 129),
+        )
+    } else {
+        (
+            Color32::from_rgb(180, 194, 208),
+            Color32::from_rgb(20, 31, 42),
+            Color32::from_rgb(36, 54, 71),
+        )
+    };
+    let btn = egui::Button::new(RichText::new(label).strong().size(12.5).color(fg))
+        .fill(bg)
+        .stroke(Stroke::new(1.0_f32, brd))
+        .corner_radius(CornerRadius::same(8));
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn dm_cell(ui: &mut egui::Ui, label: &str, val: &str) {
+    egui::Frame::new()
+        .fill(Color32::from_rgb(9, 15, 20))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(4, 3))
+        .show(ui, |ui| {
+            ui.add(egui::Label::new(RichText::new(label).size(9.5).color(Color32::from_rgb(140, 159, 179))).truncate());
+            ui.add(egui::Label::new(RichText::new(val).strong().size(11.0)).truncate());
+        });
+}
+
+fn atomic_icon_button(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    img_cache: &mut ImageCache,
+    icon_id: i32,
+    text: RichText,
+    icon_px: f32,
+    pad_x: f32,
+    pad_y: f32,
+    corner_r: u8,
+    bg: Color32,
+    bg_hover: Color32,
+    stroke: Stroke,
+    stroke_hover: Stroke,
+    star_color: Color32,
+) -> bool {
+    let max_text_w = (ui.available_width() - pad_x * 2.0 - icon_px - 6.0).max(56.0);
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        max_text_w,
+        egui::TextStyle::Body,
+    );
+    let gap = 4.0_f32;
+    let content_h = galley.size().y.max(icon_px);
+    let total = Vec2::new(pad_x * 2.0 + icon_px + gap + galley.size().x, pad_y * 2.0 + content_h);
+    let (rect, resp) = ui.allocate_exact_size(total, egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let tex_id = img_cache.get(ImageKey::Skill(icon_id), ctx).map(|t| t.id());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(corner_r),
+            if hovered { bg_hover } else { bg },
+            if hovered { stroke_hover } else { stroke },
+            egui::StrokeKind::Inside,
+        );
+        let icon_pos = egui::pos2(rect.left() + pad_x, rect.center().y - icon_px * 0.5);
+        let icon_rect = egui::Rect::from_min_size(icon_pos, Vec2::splat(icon_px));
+        if let Some(tid) = tex_id {
+            ui.painter().image(tid, icon_rect, UV_FULL, Color32::WHITE);
+        } else {
+            let star_g = egui::WidgetText::from(RichText::new("★").size((icon_px - 3.0).max(10.0)).color(star_color))
+                .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
+            let sp = egui::pos2(icon_rect.center().x - star_g.size().x * 0.5, icon_rect.center().y - star_g.size().y * 0.5);
+            ui.painter().galley(sp, star_g, star_color);
+        }
+        let text_pos = egui::pos2(icon_rect.right() + gap, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, Color32::WHITE);
+    }
+    resp.clicked()
+}
+
+fn render_skill_chip_btn(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    img_cache: &mut ImageCache,
+    icon_id: i32,
+    text: &str,
+) -> bool {
+    atomic_icon_button(
+        ui,
+        ctx,
+        img_cache,
+        icon_id,
+        RichText::new(text).size(12.0).color(Color32::from_rgb(226, 232, 240)),
+        16.0,
+        7.0,
+        3.0,
+        6,
+        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+        Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
+        Stroke::new(1.0_f32, Color32::from_rgb(52, 211, 153)),
+        Color32::from_rgb(251, 191, 36),
+    )
+}
+
+fn mini_skill_button(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    img_cache: &mut ImageCache,
+    icon_id: i32,
+    name: &str,
+    bg: Color32,
+    fg: Color32,
+) -> bool {
+    atomic_icon_button(
+        ui,
+        ctx,
+        img_cache,
+        icon_id,
+        RichText::new(name).strong().size(11.0).color(fg),
+        14.0,
+        5.0,
+        2.5,
+        5,
+        bg,
+        bg,
+        Stroke::NONE,
+        Stroke::new(1.0_f32, Color32::from_rgb(52, 211, 153)),
+        fg,
+    )
+}
+
+fn paint_rainbow_bg(painter: &egui::Painter, idx: egui::layers::ShapeIdx, rect: egui::Rect, alpha: u8) {
+    let stops = [
+        (0.00_f32, Color32::from_rgba_unmultiplied(254, 215, 226, alpha)), // pink
+        (0.25_f32, Color32::from_rgba_unmultiplied(254, 240, 199, alpha)), // warm gold
+        (0.50_f32, Color32::from_rgba_unmultiplied(209, 250, 229, alpha)), // mint
+        (0.75_f32, Color32::from_rgba_unmultiplied(219, 234, 254, alpha)), // sky
+        (1.00_f32, Color32::from_rgba_unmultiplied(237, 233, 254, alpha)), // lavender
+    ];
+    let inner = rect.shrink(1.5);
+    let mut mesh = egui::epaint::Mesh::default();
+    let uv = egui::epaint::WHITE_UV;
+    for &(t, col) in &stops {
+        let x = egui::lerp(inner.left()..=inner.right(), t);
+        mesh.vertices.push(egui::epaint::Vertex { pos: egui::pos2(x, inner.top()), uv, color: col });
+        mesh.vertices.push(egui::epaint::Vertex { pos: egui::pos2(x, inner.bottom()), uv, color: col });
+    }
+    for i in 0..(stops.len() - 1) {
+        let base = (i * 2) as u32;
+        mesh.add_triangle(base, base + 2, base + 1);
+        mesh.add_triangle(base + 1, base + 2, base + 3);
+    }
+    painter.set(idx, egui::Shape::mesh(mesh));
+}
+
+fn render_skill_pill(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    img_cache: &mut ImageCache,
+    sk: &RecommendedSkillItem,
+    selected: bool,
+) -> bool {
+    let (bg, brd, fg) = match sk.color_tier.as_str() {
+        "rainbow" => (Color32::from_rgb(212, 240, 232), Color32::from_rgb(168, 85, 247), Color32::from_rgb(15, 23, 42)),
+        "pink" => (Color32::from_rgb(251, 207, 232), Color32::from_rgb(219, 39, 119), Color32::from_rgb(80, 7, 36)),
+        "gold" => (Color32::from_rgb(253, 224, 71), Color32::from_rgb(217, 119, 6), Color32::from_rgb(69, 26, 3)),
+        _ => (Color32::from_rgb(226, 232, 240), Color32::from_rgb(148, 163, 184), Color32::from_rgb(15, 23, 42)),
+    };
+
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let grad_idx = if sk.color_tier == "rainbow" {
+        Some(ui.painter().add(egui::Shape::Noop))
+    } else {
+        None
+    };
+
+    let avail_w = ui.available_width().max(120.0);
+    let resp = egui::Frame::new()
+        .inner_margin(Margin::symmetric(9, 6))
+        .show(ui, |ui| {
+            ui.set_width((avail_w - 18.0).max(100.0));
+            ui.set_max_width((avail_w - 18.0).max(100.0));
+            ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    if let Some(tex) = img_cache.get(ImageKey::Skill(sk.icon_id), ctx) {
+                        ui.add(egui::Image::new((tex.id(), tex.size_vec2())).fit_to_exact_size(Vec2::new(20.0, 20.0)));
+                    } else {
+                        ui.label(RichText::new("★").size(12.0).color(fg));
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{}{}", sk.name, if sk.is_locked { " 🔒" } else { "" }))
+                                .strong()
+                                .size(12.5)
+                                .color(fg),
+                        )
+                        .truncate(),
+                    );
+                });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{} · {} · {}%", sk.skill_type_label, sk.source, sk.reliability_pct))
+                            .size(10.5)
+                            .color(fg),
+                    )
+                    .truncate(),
+                );
+            });
+        })
+        .response;
+
+    let click = ui
+        .interact(resp.rect, ui.next_auto_id(), egui::Sense::click())
+        .on_hover_text(format!("{}\n{} · {} · прок {}%", sk.name, sk.skill_type_label, sk.source, sk.reliability_pct))
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hovered = click.hovered();
+    let final_brd = if selected {
+        Color32::from_rgb(16, 185, 129)
+    } else if hovered {
+        Color32::from_rgb(52, 211, 153)
+    } else {
+        brd
+    };
+    let brd_w = if selected {
+        2.5_f32
+    } else if hovered {
+        2.0_f32
+    } else {
+        1.5_f32
+    };
+    let alpha = if sk.is_locked { 185 } else { 255 };
+    let fill = Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), alpha);
+
+    ui.painter().set(
+        bg_idx,
+        egui::epaint::RectShape::new(
+            resp.rect,
+            CornerRadius::same(8),
+            fill,
+            Stroke::new(brd_w, final_brd),
+            egui::StrokeKind::Inside,
+        ),
+    );
+    if let Some(g_idx) = grad_idx {
+        paint_rainbow_bg(ui.painter(), g_idx, resp.rect, alpha);
+    }
+
+    click.clicked()
+}
+
+fn tier_label_ru(tier: &str) -> &'static str {
+    match tier {
+        "rainbow" => "Радужный (Ульта)",
+        "pink" => "Розовый (Эволюция)",
+        "gold" => "Золотой (Gold)",
+        _ => "Белый (White)",
+    }
+}
+
+fn fmt_num(v: f64) -> String {
+    let n = v.round() as i64;
+    let sign = if n < 0 { "-" } else { "" };
+    let s = n.abs().to_string();
+    let bytes = s.as_bytes();
+    let mut out = String::new();
+    for (i, &b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(b as char);
+    }
+    format!("{}{}", sign, out)
+}

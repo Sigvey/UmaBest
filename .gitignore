@@ -1,0 +1,9 @@
+/target/
+/cache/
+/umadump/
+umabest_config.json
+UmaBest.exe
+*.exe
+*.pdb
+*.tmp
+*.log

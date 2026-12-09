@@ -1,0 +1,14 @@
+{
+  "UmaMoeApiKey": "",
+  "MasterDbPath": "",
+  "UmadumpDir": "",
+  "UmadumpExePath": "",
+  "ScenarioMode": "auto",
+  "PreferredScenarioId": 5,
+  "AllowAptitudeUpgrade": true,
+  "PreferStyleDiversity": true,
+  "PinnedSlots": {},
+  "ExcludedCharaIds": [],
+  "SelectedLocalParent1": {},
+  "SelectedRentalParent2": {}
+}
