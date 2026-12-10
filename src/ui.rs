@@ -209,6 +209,8 @@ pub struct UmaBestApp {
     modal_slot_key: Option<String>,
     rental_expanded: bool,
     selected_skill_id: Option<i32>,
+    selected_skill_anchor: Option<egui::Rect>,
+    skill_popup_height: f32,
     borrow_search_sc_id: i32,
     borrow_holders: Vec<SupportHolderRow>,
     borrow_status: String,
@@ -295,6 +297,8 @@ impl UmaBestApp {
             modal_slot_key: None,
             rental_expanded: false,
             selected_skill_id: None,
+            selected_skill_anchor: None,
+            skill_popup_height: 260.0,
             borrow_search_sc_id: 0,
             borrow_holders: Vec::new(),
             borrow_status: String::new(),
@@ -752,7 +756,10 @@ impl eframe::App for UmaBestApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(Color32::from_rgb(11, 17, 22)).inner_margin(Margin::same(16)))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.active_tab {
+                egui::ScrollArea::vertical()
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| match self.active_tab {
                     ActiveTab::Plan => self.render_plan_tab(ui, ctx),
                     ActiveTab::Current => self.render_current_tab(ui),
                     ActiveTab::Friends => self.render_friends_tab(ui, ctx),
@@ -1083,6 +1090,7 @@ impl UmaBestApp {
             self.modal_slot_key = Some(sk);
             self.rental_expanded = false;
             self.selected_skill_id = None;
+            self.selected_skill_anchor = None;
             self.borrow_holders.clear();
             self.borrow_status.clear();
             ctx.request_repaint();
@@ -1095,13 +1103,22 @@ impl UmaBestApp {
             return;
         };
 
-        let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut close_modal = false;
+        if esc_pressed {
+            if self.selected_skill_id.is_some() {
+                self.selected_skill_id = None;
+                self.selected_skill_anchor = None;
+            } else {
+                close_modal = true;
+            }
+        }
         let mut p1_change: Option<i64> = None;
         let mut p2_select: Option<String> = None;
         let mut do_search_slot = false;
         let mut do_search_borrow: Option<i32> = None;
         let mut copy_req: Option<(String, &'static str)> = None;
-        let mut clicked_skill: Option<(i32, bool)> = None; // (skill_id, force_open)
+        let mut clicked_skill: Option<(i32, egui::Rect)> = None;
 
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() - 32.0).min(1240.0).max(400.0);
@@ -1173,9 +1190,10 @@ impl UmaBestApp {
                 );
                 ui.separator();
 
-                let content_w = (inner_w - 14.0).max(340.0);
+                let content_w = (inner_w - 2.0).max(340.0);
                 egui::ScrollArea::vertical()
                     .id_salt("modal_body_scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .max_width(inner_w)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -1299,8 +1317,8 @@ impl UmaBestApp {
                                     ui.add_space(8.0);
                                     ui.horizontal_wrapped(|ui| {
                                         ui.label(RichText::new("Уникальный скилл:").strong());
-                                        if render_skill_chip_btn(ui, ctx, &mut self.img_cache, run.unique_skill_icon_id, &run.unique_skill_name) {
-                                            clicked_skill = Some((run.unique_skill_id, true));
+                                        if let Some(rect) = render_skill_chip_btn(ui, ctx, &mut self.img_cache, run.unique_skill_icon_id, &run.unique_skill_name) {
+                                            clicked_skill = Some((run.unique_skill_id, rect));
                                         }
                                         ui.label(
                                             RichText::new(format!("(надёжность в TT ~{}%)", run.unique_reliability))
@@ -1323,8 +1341,8 @@ impl UmaBestApp {
                                             ui.label(RichText::new("★ Потенциал откроет:").size(12.0).color(Color32::from_rgb(252, 211, 77)));
                                             for aw in &run.awakening_unlock_items {
                                                 let lbl = format!("{} ({})", aw.name, aw.source);
-                                                if render_skill_chip_btn(ui, ctx, &mut self.img_cache, aw.icon_id, &lbl) {
-                                                    clicked_skill = Some((aw.skill_id, true));
+                                                if let Some(rect) = render_skill_chip_btn(ui, ctx, &mut self.img_cache, aw.icon_id, &lbl) {
+                                                    clicked_skill = Some((aw.skill_id, rect));
                                                 }
                                             }
                                         });
@@ -1471,8 +1489,8 @@ impl UmaBestApp {
                                                             } else {
                                                                 (Color32::from_rgb(226, 232, 240), Color32::from_rgb(15, 23, 42))
                                                             };
-                                                            if mini_skill_button(ui, ctx, &mut self.img_cache, sk.icon_id, &sk.name, bg, fg) {
-                                                                clicked_skill = Some((sk.skill_id, true));
+                                                            if let Some(rect) = mini_skill_button(ui, ctx, &mut self.img_cache, sk.icon_id, &sk.name, bg, fg) {
+                                                                clicked_skill = Some((sk.skill_id, rect));
                                                             }
                                                         }
                                                     });
@@ -1611,114 +1629,12 @@ impl UmaBestApp {
                                     ui.columns(skill_cols, |cols| {
                                         for (i, sk) in row.iter().enumerate() {
                                             let is_selected = self.selected_skill_id == Some(sk.skill_id);
-                                            if render_skill_pill(&mut cols[i], ctx, &mut self.img_cache, sk, is_selected) {
-                                                clicked_skill = Some((sk.skill_id, false));
+                                            if let Some(rect) = render_skill_pill(&mut cols[i], ctx, &mut self.img_cache, sk, is_selected) {
+                                                clicked_skill = Some((sk.skill_id, rect));
                                             }
                                         }
                                     });
                                     ui.add_space(6.0);
-                                }
-
-                                let anim_open = ctx.animate_bool(egui::Id::new("skill_drawer_open"), self.selected_skill_id.is_some());
-                                if anim_open > 0.01 {
-                                    if let Some(sid) = self.selected_skill_id {
-                                        if let Some(sk) = find_skill_in_runner(&run, sid) {
-                                            ui.add_space(10.0 * anim_open);
-                                            egui::Frame::new()
-                                                .fill(Color32::from_rgb(12, 20, 28))
-                                                .stroke(Stroke::new(1.5_f32, Color32::from_rgb(52, 211, 153)))
-                                                .corner_radius(CornerRadius::same(10))
-                                                .inner_margin(Margin::same(14))
-                                                .show(ui, |ui| {
-                                                    row_split_right_top(
-                                                        ui,
-                                                        |ui| {
-                                                            if btn_secondary(ui, "✕ Свернуть").clicked() {
-                                                                clicked_skill = Some((sid, false));
-                                                            }
-                                                        },
-                                                        |ui| {
-                                                            if let Some(tex) = self.img_cache.get(ImageKey::Skill(sk.icon_id), ctx) {
-                                                                ui.add(egui::Image::new((tex.id(), tex.size_vec2())).fit_to_exact_size(Vec2::new(34.0, 34.0)));
-                                                            }
-                                                            ui.vertical(|ui| {
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        RichText::new(format!("{}{}", sk.name, if sk.is_locked { " 🔒" } else { "" }))
-                                                                            .strong()
-                                                                            .size(15.5)
-                                                                            .color(Color32::WHITE),
-                                                                    )
-                                                                    .wrap(),
-                                                                );
-                                                                ui.horizontal_wrapped(|ui| {
-                                                                    color_pill(ui, tier_label_ru(&sk.color_tier), Color32::from_rgb(30, 41, 52), Color32::WHITE);
-                                                                    color_pill(
-                                                                        ui,
-                                                                        &format!("Тип: {}", sk.skill_type_label),
-                                                                        Color32::from_rgb(20, 46, 68),
-                                                                        Color32::from_rgb(125, 211, 252),
-                                                                    );
-                                                                    color_pill(ui, &format!("Источник: {}", sk.source), Color32::from_rgb(30, 41, 52), Color32::WHITE);
-                                                                    if sk.is_locked {
-                                                                        color_pill(ui, "Нужно поднять Potential", Color32::from_rgb(70, 48, 18), Color32::from_rgb(252, 211, 77));
-                                                                    }
-                                                                });
-                                                            });
-                                                        },
-                                                    );
-
-                                                    ui.add_space(8.0);
-                                                    ui.columns(2, |cols| {
-                                                        egui::Frame::new()
-                                                            .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 18))
-                                                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(16, 185, 129, 110)))
-                                                            .corner_radius(CornerRadius::same(8))
-                                                            .inner_margin(Margin::same(10))
-                                                            .show(&mut cols[0], |ui| {
-                                                                ui.label(RichText::new("НОРМАЛЬНОЕ ОПИСАНИЕ (МЕХАНИКА)").strong().size(11.0).color(Color32::from_rgb(110, 231, 183)));
-                                                                ui.add_space(4.0);
-                                                                ui.add(egui::Label::new(RichText::new(format!("Эффект: {}", sk.effects_text)).size(12.5)).wrap());
-                                                                ui.add(egui::Label::new(RichText::new(format!("Условия: {}", sk.conditions_text)).size(12.5)).wrap());
-                                                                ui.add(egui::Label::new(RichText::new(format!("Суть: {}", sk.human_description)).size(12.5)).wrap());
-                                                            });
-                                                        egui::Frame::new()
-                                                            .fill(Color32::from_rgb(9, 15, 21))
-                                                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 58, 72)))
-                                                            .corner_radius(CornerRadius::same(8))
-                                                            .inner_margin(Margin::same(10))
-                                                            .show(&mut cols[1], |ui| {
-                                                                ui.label(RichText::new("ОПИСАНИЕ ИЗ ИГРЫ").strong().size(11.0).color(Color32::from_rgb(140, 159, 179)));
-                                                                ui.add_space(4.0);
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        RichText::new(if sk.description.is_empty() {
-                                                                            "Нет описания в master.mdb"
-                                                                        } else {
-                                                                            &sk.description
-                                                                        })
-                                                                        .size(12.5),
-                                                                    )
-                                                                    .wrap(),
-                                                                );
-                                                            });
-                                                    });
-
-                                                    ui.add_space(8.0);
-                                                    let wit_txt = if sk.no_wit_check {
-                                                        "100% (без проверки Wit)".to_string()
-                                                    } else {
-                                                        format!("{}%", sk.wit_pct)
-                                                    };
-                                                    ui.columns(4, |cols| {
-                                                        bd_cell(&mut cols[0], "Базовые очки", &sk.base_trigger_pts.to_string(), false);
-                                                        bd_cell(&mut cols[1], "Шанс условия", &format!("{}%", sk.condition_pct), false);
-                                                        bd_cell(&mut cols[2], "Шанс от Wit", &wit_txt, false);
-                                                        bd_cell(&mut cols[3], "Прок / Вклад", &format!("{}% · ~{} TT", sk.reliability_pct, sk.expected_tt_score), true);
-                                                    });
-                                                });
-                                        }
-                                    }
                                 }
                             });
                         }
@@ -1938,13 +1854,232 @@ impl UmaBestApp {
 
         if close_modal {
             self.modal_slot_key = None;
+            self.selected_skill_id = None;
+            self.selected_skill_anchor = None;
         }
-        if let Some((sid, force_open)) = clicked_skill {
+        let just_clicked_skill = clicked_skill.is_some();
+        if let Some((sid, rect)) = clicked_skill {
             if sid > 0 {
-                if !force_open && self.selected_skill_id == Some(sid) {
+                let same_widget = self.selected_skill_id == Some(sid)
+                    && self
+                        .selected_skill_anchor
+                        .is_some_and(|a| (a.center() - rect.center()).length() < 4.0);
+                if same_widget {
                     self.selected_skill_id = None;
+                    self.selected_skill_anchor = None;
                 } else {
                     self.selected_skill_id = Some(sid);
+                    self.selected_skill_anchor = Some(rect);
+                }
+            }
+        }
+        if !close_modal {
+            if let (Some(sid), Some(anchor)) = (self.selected_skill_id, self.selected_skill_anchor) {
+                if let Some(sk) = find_skill_in_runner(&run, sid) {
+                    let pop_w = (screen.width() - 32.0).min(500.0).max(320.0);
+                    let est_h = self.skill_popup_height.clamp(160.0, 440.0);
+                    let max_x = (screen.right() - pop_w - 14.0).max(screen.left() + 14.0);
+                    let pos_x = anchor.left().clamp(screen.left() + 14.0, max_x);
+                    let below_y = anchor.bottom() + 6.0;
+                    let pos_y = if below_y + est_h <= screen.bottom() - 12.0 {
+                        below_y
+                    } else {
+                        (anchor.top() - est_h - 6.0).max(screen.top() + 12.0)
+                    };
+
+                    let mut close_skill_popup = false;
+                    let area_resp = egui::Area::new(egui::Id::new("skill_detail_popover"))
+                        .order(egui::Order::Tooltip)
+                        .fixed_pos(egui::pos2(pos_x, pos_y))
+                        .show(ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(Color32::from_rgb(12, 20, 28))
+                                .stroke(Stroke::new(1.5_f32, Color32::from_rgb(52, 211, 153)))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(Margin::same(12))
+                                .shadow(egui::epaint::Shadow {
+                                    offset: [0, 6],
+                                    blur: 16,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 160),
+                                })
+                                .show(ui, |ui| {
+                                    let inner_pop_w = (pop_w - 24.0).max(280.0);
+                                    ui.set_width(inner_pop_w);
+                                    ui.set_max_width(inner_pop_w);
+
+                                    row_split_right_top(
+                                        ui,
+                                        |ui| {
+                                            if btn_secondary(ui, "✕").clicked() {
+                                                close_skill_popup = true;
+                                            }
+                                        },
+                                        |ui| {
+                                            if let Some(tex) = self.img_cache.get(ImageKey::Skill(sk.icon_id), ctx) {
+                                                ui.add(
+                                                    egui::Image::new((tex.id(), tex.size_vec2()))
+                                                        .fit_to_exact_size(Vec2::new(28.0, 28.0)),
+                                                );
+                                            }
+                                            ui.vertical(|ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{}{}",
+                                                            sk.name,
+                                                            if sk.is_locked { " 🔒" } else { "" }
+                                                        ))
+                                                        .strong()
+                                                        .size(14.5)
+                                                        .color(Color32::WHITE),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                                ui.horizontal_wrapped(|ui| {
+                                                    color_pill(
+                                                        ui,
+                                                        tier_label_ru(&sk.color_tier),
+                                                        Color32::from_rgb(30, 41, 52),
+                                                        Color32::WHITE,
+                                                    );
+                                                    color_pill(
+                                                        ui,
+                                                        &sk.skill_type_label,
+                                                        Color32::from_rgb(20, 46, 68),
+                                                        Color32::from_rgb(125, 211, 252),
+                                                    );
+                                                    color_pill(
+                                                        ui,
+                                                        &sk.source,
+                                                        Color32::from_rgb(30, 41, 52),
+                                                        Color32::WHITE,
+                                                    );
+                                                    if sk.is_locked {
+                                                        color_pill(
+                                                            ui,
+                                                            "Нужно поднять Potential",
+                                                            Color32::from_rgb(70, 48, 18),
+                                                            Color32::from_rgb(252, 211, 77),
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                        },
+                                    );
+
+                                    ui.add_space(6.0);
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 18))
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(16, 185, 129, 110)))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.set_width((inner_pop_w - 16.0).max(200.0));
+                                            ui.label(
+                                                RichText::new("НОРМАЛЬНОЕ ОПИСАНИЕ (МЕХАНИКА)")
+                                                    .strong()
+                                                    .size(10.5)
+                                                    .color(Color32::from_rgb(110, 231, 183)),
+                                            );
+                                            ui.add_space(3.0);
+                                            if !sk.effects_text.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!("Эффект: {}", sk.effects_text)).size(12.0),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                            if !sk.conditions_text.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!("Условия: {}", sk.conditions_text)).size(12.0),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                            if !sk.human_description.is_empty() {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!("Суть: {}", sk.human_description)).size(12.0),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
+                                        });
+
+                                    ui.add_space(5.0);
+                                    egui::Frame::new()
+                                        .fill(Color32::from_rgb(9, 15, 21))
+                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 58, 72)))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.set_width((inner_pop_w - 16.0).max(200.0));
+                                            ui.label(
+                                                RichText::new("ОПИСАНИЕ ИЗ ИГРЫ")
+                                                    .strong()
+                                                    .size(10.5)
+                                                    .color(Color32::from_rgb(140, 159, 179)),
+                                            );
+                                            ui.add_space(3.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(if sk.description.is_empty() {
+                                                        "Нет описания в master.mdb"
+                                                    } else {
+                                                        &sk.description
+                                                    })
+                                                    .size(12.0),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
+
+                                    ui.add_space(6.0);
+                                    let wit_txt = if sk.no_wit_check {
+                                        "100% (без Wit)".to_string()
+                                    } else {
+                                        format!("{}%", sk.wit_pct)
+                                    };
+                                    ui.columns(4, |cols| {
+                                        bd_cell(&mut cols[0], "База", &sk.base_trigger_pts.to_string(), false);
+                                        bd_cell(&mut cols[1], "Условие", &format!("{}%", sk.condition_pct), false);
+                                        bd_cell(&mut cols[2], "Wit", &wit_txt, false);
+                                        bd_cell(
+                                            &mut cols[3],
+                                            "Прок / TT",
+                                            &format!("{}% · ~{}", sk.reliability_pct, sk.expected_tt_score),
+                                            true,
+                                        );
+                                    });
+                                });
+                        });
+
+                    let pop_rect = area_resp.response.rect;
+                    self.skill_popup_height = pop_rect.height();
+
+                    let pointer_inside = ctx.input(|i| {
+                        i.pointer
+                            .interact_pos()
+                            .or_else(|| i.pointer.hover_pos())
+                            .is_some_and(|p| pop_rect.contains(p))
+                    });
+                    if !just_clicked_skill
+                        && !pointer_inside
+                        && ctx.input(|i| {
+                            i.pointer.primary_clicked()
+                                || i.smooth_scroll_delta.y.abs() > 2.0
+                                || i.raw_scroll_delta.y.abs() > 2.0
+                        })
+                    {
+                        close_skill_popup = true;
+                    }
+                    if close_skill_popup {
+                        self.selected_skill_id = None;
+                        self.selected_skill_anchor = None;
+                    }
                 }
             }
         }
@@ -2519,6 +2654,7 @@ impl UmaBestApp {
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
+                            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                             .max_height(430.0)
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
@@ -2770,6 +2906,7 @@ impl UmaBestApp {
 
                 egui::ScrollArea::vertical()
                     .id_salt("setup_wizard_scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         // BLOCK 1: umadump.exe link + Drag & Drop installer
@@ -3452,7 +3589,7 @@ fn atomic_icon_button(
     stroke: Stroke,
     stroke_hover: Stroke,
     star_color: Color32,
-) -> bool {
+) -> Option<egui::Rect> {
     let max_text_w = (ui.available_width() - pad_x * 2.0 - icon_px - 6.0).max(56.0);
     let galley = egui::WidgetText::from(text).into_galley(
         ui,
@@ -3489,7 +3626,7 @@ fn atomic_icon_button(
         let text_pos = egui::pos2(icon_rect.right() + gap, rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(text_pos, galley, Color32::WHITE);
     }
-    resp.clicked()
+    if resp.clicked() { Some(rect) } else { None }
 }
 
 fn render_skill_chip_btn(
@@ -3498,7 +3635,7 @@ fn render_skill_chip_btn(
     img_cache: &mut ImageCache,
     icon_id: i32,
     text: &str,
-) -> bool {
+) -> Option<egui::Rect> {
     atomic_icon_button(
         ui,
         ctx,
@@ -3525,7 +3662,7 @@ fn mini_skill_button(
     name: &str,
     bg: Color32,
     fg: Color32,
-) -> bool {
+) -> Option<egui::Rect> {
     atomic_icon_button(
         ui,
         ctx,
@@ -3574,7 +3711,7 @@ fn render_skill_pill(
     img_cache: &mut ImageCache,
     sk: &RecommendedSkillItem,
     selected: bool,
-) -> bool {
+) -> Option<egui::Rect> {
     let (bg, brd, fg) = match sk.color_tier.as_str() {
         "rainbow" => (Color32::from_rgb(212, 240, 232), Color32::from_rgb(168, 85, 247), Color32::from_rgb(15, 23, 42)),
         "pink" => (Color32::from_rgb(251, 207, 232), Color32::from_rgb(219, 39, 119), Color32::from_rgb(80, 7, 36)),
@@ -3660,7 +3797,7 @@ fn render_skill_pill(
         paint_rainbow_bg(ui.painter(), g_idx, resp.rect, alpha);
     }
 
-    click.clicked()
+    if click.clicked() { Some(resp.rect) } else { None }
 }
 
 fn tier_label_ru(tier: &str) -> &'static str {

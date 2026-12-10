@@ -132,7 +132,7 @@ fn configure_theme(ctx: &egui::Context) {
     style.spacing.button_padding = Vec2::new(11.0, 5.5);
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.window_margin = Margin::same(14);
-    style.spacing.scroll = egui::style::ScrollStyle::solid();
+    style.spacing.scroll = egui::style::ScrollStyle::floating();
 
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.set_style_of(egui::Theme::Dark, style.clone());
