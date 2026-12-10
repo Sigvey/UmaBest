@@ -1544,7 +1544,8 @@ impl UmaBestApp {
                                         .max_col_width(220.0)
                                         .spacing([14.0, 4.0])
                                         .show(ui, |ui| {
-                                            for hdr in ["Сценарий", "Колода", "Borrow", "Статы (Spd/Sta/Pow/Gut/Wit)", "Скиллы", "TT-счёт", "vs Grand Masters"] {
+                                            let vs_hdr = format!("vs {}", self.core.plan.latest_scenario_name);
+                                            for hdr in ["Сценарий", "Колода", "Borrow", "Статы (Spd/Sta/Pow/Gut/Wit)", "Скиллы", "TT-счёт", vs_hdr.as_str()] {
                                                 ui.label(RichText::new(hdr).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
                                             }
                                             ui.end_row();
@@ -2590,26 +2591,31 @@ impl UmaBestApp {
                 ui.checkbox(&mut self.cfg_diversity, "Предпочитать разные стили бега внутри категории (3 разных стиля = макс. бонусы позиционирования)");
                 ui.add_space(8.0);
                 ui.label("Режим выбора сценария тренировки:");
-                let scen_opts = [
-                    ("auto", "Авто (лучший сценарий на каждую дистанцию — рекомендуется)"),
-                    ("5", "Только Grand Masters"),
-                    ("3", "Только Our Grand Concert"),
-                    ("4", "Только Trackblazer"),
-                    ("2", "Только Unity Cup"),
-                    ("1", "Только URA Finale"),
-                ];
+                let mut scen_opts: Vec<(String, String)> = vec![(
+                    "auto".to_string(),
+                    "Авто (лучший сценарий на каждую дистанцию — рекомендуется)".to_string(),
+                )];
+                let mut avail_scens: Vec<&MasterScenario> = self.core.master.scenarios.values().collect();
+                avail_scens.sort_by(|a, b| b.sort_id.cmp(&a.sort_id).then_with(|| b.scenario_id.cmp(&a.scenario_id)));
+                for sc in avail_scens {
+                    scen_opts.push((
+                        sc.scenario_id.to_string(),
+                        format!("Только {}", scenario_label(sc.scenario_id, &sc.short_name)),
+                    ));
+                }
                 let cur_lbl = scen_opts
                     .iter()
-                    .find(|(v, _)| *v == self.cfg_scenario_mode)
-                    .map(|(_, l)| *l)
-                    .unwrap_or(scen_opts[0].1);
+                    .find(|(v, _)| v == &self.cfg_scenario_mode)
+                    .map(|(_, l)| l.as_str())
+                    .unwrap_or(scen_opts[0].1.as_str())
+                    .to_string();
                 egui::ComboBox::from_id_salt("cfg_scen_combo")
                     .selected_text(cur_lbl)
                     .truncate()
                     .width(ui.available_width())
                     .show_ui(ui, |ui| {
-                        for (val, lbl) in scen_opts {
-                            ui.selectable_value(&mut self.cfg_scenario_mode, val.to_string(), lbl);
+                        for (val, lbl) in &scen_opts {
+                            ui.selectable_value(&mut self.cfg_scenario_mode, val.clone(), lbl);
                         }
                     });
 

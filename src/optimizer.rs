@@ -101,8 +101,22 @@ pub fn build_optimal_plan(
     plan.latest_scenario_id = latest_scen.scenario_id;
     plan.latest_scenario_name = latest_scen.short_name.clone();
 
-    let search_scenarios: Vec<i32> = if forced_scenario_id > 0 { vec![forced_scenario_id] } else { vec![5, 3] };
-    let all_scenarios = [5, 3, 4, 2, 1];
+    let mut scen_list: Vec<&MasterScenario> = master.scenarios.values().collect();
+    scen_list.sort_by(|a, b| b.sort_id.cmp(&a.sort_id).then_with(|| b.scenario_id.cmp(&a.scenario_id)));
+    let mut all_scenarios: Vec<i32> = Vec::new();
+    for s in scen_list {
+        if !all_scenarios.contains(&s.scenario_id) {
+            all_scenarios.push(s.scenario_id);
+        }
+    }
+    if all_scenarios.is_empty() {
+        all_scenarios = vec![5, 3, 4, 2, 1];
+    }
+    let search_scenarios: Vec<i32> = if forced_scenario_id > 0 {
+        vec![forced_scenario_id]
+    } else {
+        all_scenarios.iter().take(2).copied().collect()
+    };
 
     let excluded: HashSet<i32> = config.excluded_chara_ids.iter().copied().collect();
     let pinned = &config.pinned_slots;
@@ -209,7 +223,7 @@ pub fn build_optimal_plan(
             let mut latest_idx: Option<usize> = None;
 
             for &sid in &all_scenarios {
-                let Some(sc_obj) = master.get_scenario(sid).cloned() else { continue };
+                let Some(sc_obj) = master.scenarios.get(&sid).cloned() else { continue };
                 let deck = deck_opt.build_best_deck(
                     Some(mc),
                     account,
@@ -485,7 +499,7 @@ fn evaluate_card_for_slot(
     tmp_parents.parent_1 = p1_opt.clone();
 
     for &sid in search_scenarios {
-        let Some(sc_obj) = master.get_scenario(sid) else { continue };
+        let Some(sc_obj) = master.scenarios.get(&sid) else { continue };
         let dk_key = ((oc.chara_id as i64) << 24) | ((cat as u32 as i64) << 16) | ((style_id as u32 as i64) << 8) | (sid as u32 as i64);
         if !deck_cache.contains_key(&dk_key) {
             let dk = deck_opt.build_best_deck(Some(mc), account, cat, style_id, Some(sc_obj), Some(deck_pool_cache), false);
