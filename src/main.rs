@@ -187,6 +187,23 @@ fn run_self_test(out_path: &str, app_dir: PathBuf) {
         core.plan.friend_audit_summary.duplicate_count,
         core.plan.friend_audit_summary.outdated_count
     ));
+    let spike_list: Vec<String> = core
+        .plan
+        .support_lb_spikes
+        .iter()
+        .map(|s| format!("{}(LB{}->{}: +{}% [{}])", s.name, s.cur_lb, s.next_lb, s.jump_pct, s.highlights.join(",")))
+        .collect();
+    lines.push(format!("LB_SPIKES={}: {}", core.plan.support_lb_spikes.len(), spike_list.join(" | ")));
+    let dead_tot: i32 = core
+        .plan
+        .current_team
+        .categories
+        .iter()
+        .flat_map(|c| &c.runners)
+        .map(|r| r.dead_skill_count)
+        .sum();
+    lines.push(format!("VET_DEAD_SKILLS={}", dead_tot));
+    lines.push(format!("MULTI_SLOT_RENTALS={}", core.plan.multi_slot_rentals.len()));
 
     let _ = fs::write(out_path, lines.join("\n"));
     if !parity_ok {

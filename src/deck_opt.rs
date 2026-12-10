@@ -652,22 +652,7 @@ impl<'a> SupportDeckOptimizer<'a> {
         }
 
         // Intrinsic first-principles card score (equal across types!)
-        let stat_bonus_sum = s.speed_bonus + s.stamina_bonus + s.power_bonus + s.guts_bonus + s.wit_bonus;
-        let intrinsic_power = s.friendship_bonus * 0.85
-            + s.training_eff * 1.65
-            + s.mood_effect * 0.35
-            + s.specialty_priority * 0.42
-            + s.initial_friendship * 0.32
-            + s.race_bonus * (if sid == 4 { 2.8 } else { 0.85 })
-            + s.skill_point_bonus * 16.0
-            + s.hint_levels * 4.5
-            + s.hint_freq * 0.16
-            + stat_bonus_sum * 9.5
-            + (s.init_speed + s.init_stamina + s.init_power + s.init_guts + s.init_wit) * 0.18
-            + s.energy_cost_red * 1.2
-            + s.wit_friend_recovery * 3.0
-            + if is_scen_link { 32.0 + (lb as f64) * 3.0 } else { 0.0 }
-            + skill_val.min(45.0);
+        let intrinsic_power = compute_card_intrinsic_score(s, sid, is_scen_link, lb, skill_val);
 
         let mut stat_bonuses = Vec::new();
         if s.speed_bonus > 0.0 { stat_bonuses.push(format!("Spd +{}", s.speed_bonus as i32)); }
@@ -736,58 +721,115 @@ impl<'a> SupportDeckOptimizer<'a> {
     }
 
     fn populate_deck_card_skills(&self, e: &mut DeckCardEntry, msc: &MasterSupportCard, cat_index: usize, style_id: i32) {
-        let mut good_skills = Vec::new();
-        let mut good_skill_tiers: Vec<RecommendedSkillItem> = Vec::new();
-        let mut seen = HashSet::new();
-
-        for &sk_id in msc.event_skill_ids.iter().chain(msc.hint_skill_ids.iter()) {
-            if !seen.insert(sk_id) {
-                continue;
-            }
-            let ev = evaluate_skill_default(self.master, sk_id, cat_index, style_id);
-            if !ev.is_compatible {
-                continue;
-            }
-            let is_evt = msc.event_skill_ids.contains(&sk_id);
-            let sk_obj = self.master.skills.get(&sk_id);
-            let sn = sk_obj.map(|s| s.name.clone()).unwrap_or_else(|| self.master.get_skill_name(sk_id));
-            if !good_skills.contains(&sn) {
-                good_skills.push(sn.clone());
-            }
-            let rarity = sk_obj.map(|s| s.rarity).unwrap_or(1);
-            let color_tier = if rarity >= 6 {
-                "pink"
-            } else if rarity == 2 {
-                "gold"
-            } else {
-                "white"
-            }
-            .to_string();
-            let mut item = RecommendedSkillItem {
-                skill_id: sk_id,
-                name: sn,
-                description: sk_obj.map(|s| s.description.clone()).unwrap_or_default(),
-                rarity,
-                color_tier,
-                source: if is_evt { i18n::t("deck.source_event") } else { i18n::t("deck.source_hint") },
-                reliability_pct: (ev.reliability * 100.0).round() as i32,
-                expected_tt_score: ev.expected_tt_score.round() as i32,
-                ..Default::default()
-            };
-            populate_skill_item(&mut item, sk_obj, Some(&ev));
-            good_skill_tiers.push(item);
-        }
-
-        good_skill_tiers.sort_by(|a, b| {
-            let ta = if a.color_tier == "gold" { 0 } else { 1 };
-            let tb = if b.color_tier == "gold" { 0 } else { 1 };
-            ta.cmp(&tb).then_with(|| b.tt_per_100_sp.cmp(&a.tt_per_100_sp))
-        });
-        good_skill_tiers.truncate(5);
-        good_skills.truncate(5);
-        e.key_skills = good_skills;
-        e.key_skill_tiers = good_skill_tiers;
+        populate_deck_card_skills_with_master(self.master, e, msc, cat_index, style_id);
     }
+}
+
+pub fn compute_card_intrinsic_score(
+    s: &ComputedSupportStats,
+    sid: i32,
+    is_scen_link: bool,
+    lb: i32,
+    skill_val: f64,
+) -> f64 {
+    let stat_bonus_sum = s.speed_bonus + s.stamina_bonus + s.power_bonus + s.guts_bonus + s.wit_bonus;
+    s.friendship_bonus * 0.85
+        + s.training_eff * 1.65
+        + s.mood_effect * 0.35
+        + s.specialty_priority * 0.42
+        + s.initial_friendship * 0.32
+        + s.race_bonus * (if sid == 4 { 2.8 } else { 0.85 })
+        + s.skill_point_bonus * 16.0
+        + s.hint_levels * 4.5
+        + s.hint_freq * 0.16
+        + stat_bonus_sum * 9.5
+        + (s.init_speed + s.init_stamina + s.init_power + s.init_guts + s.init_wit) * 0.18
+        + s.energy_cost_red * 1.2
+        + s.wit_friend_recovery * 3.0
+        + if is_scen_link { 32.0 + (lb as f64) * 3.0 } else { 0.0 }
+        + skill_val.min(45.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_populated_deck_card_entry(
+    master: &MasterData,
+    msc: &MasterSupportCard,
+    lb: i32,
+    level: i32,
+    is_borrow: bool,
+    cat_index: usize,
+    style_id: i32,
+    scen: Option<&MasterScenario>,
+    account: &AccountData,
+) -> (DeckCardEntry, SimCard) {
+    let s = compute_support_effects(msc, level);
+    let opt = SupportDeckOptimizer::new(master);
+    let mut prep = opt.prepare_card(msc, &s, lb, level, is_borrow, cat_index, style_id, scen);
+    populate_deck_card_skills_with_master(master, &mut prep.entry, msc, cat_index, style_id);
+    if is_borrow {
+        attach_borrow_friends(&mut prep.entry, account);
+    }
+    (prep.entry, prep.sim)
+}
+
+fn populate_deck_card_skills_with_master(
+    master: &MasterData,
+    e: &mut DeckCardEntry,
+    msc: &MasterSupportCard,
+    cat_index: usize,
+    style_id: i32,
+) {
+    let mut good_skills = Vec::new();
+    let mut good_skill_tiers: Vec<RecommendedSkillItem> = Vec::new();
+    let mut seen = HashSet::new();
+
+    for &sk_id in msc.event_skill_ids.iter().chain(msc.hint_skill_ids.iter()) {
+        if !seen.insert(sk_id) {
+            continue;
+        }
+        let ev = evaluate_skill_default(master, sk_id, cat_index, style_id);
+        if !ev.is_compatible {
+            continue;
+        }
+        let is_evt = msc.event_skill_ids.contains(&sk_id);
+        let sk_obj = master.skills.get(&sk_id);
+        let sn = sk_obj.map(|s| s.name.clone()).unwrap_or_else(|| master.get_skill_name(sk_id));
+        if !good_skills.contains(&sn) {
+            good_skills.push(sn.clone());
+        }
+        let rarity = sk_obj.map(|s| s.rarity).unwrap_or(1);
+        let color_tier = if rarity >= 6 {
+            "pink"
+        } else if rarity == 2 {
+            "gold"
+        } else {
+            "white"
+        }
+        .to_string();
+        let mut item = RecommendedSkillItem {
+            skill_id: sk_id,
+            name: sn,
+            description: sk_obj.map(|s| s.description.clone()).unwrap_or_default(),
+            rarity,
+            color_tier,
+            source: if is_evt { i18n::t("deck.source_event") } else { i18n::t("deck.source_hint") },
+            reliability_pct: (ev.reliability * 100.0).round() as i32,
+            expected_tt_score: ev.expected_tt_score.round() as i32,
+            ..Default::default()
+        };
+        populate_skill_item(&mut item, sk_obj, Some(&ev));
+        good_skill_tiers.push(item);
+    }
+
+    good_skill_tiers.sort_by(|a, b| {
+        let ta = if a.color_tier == "gold" { 0 } else { 1 };
+        let tb = if b.color_tier == "gold" { 0 } else { 1 };
+        ta.cmp(&tb).then_with(|| b.tt_per_100_sp.cmp(&a.tt_per_100_sp))
+    });
+    good_skill_tiers.truncate(5);
+    good_skills.truncate(5);
+    e.key_skills = good_skills;
+    e.key_skill_tiers = good_skill_tiers;
 }
 
 fn build_equal_footing_owned_shortlist<'a>(

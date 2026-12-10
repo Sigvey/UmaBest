@@ -14,6 +14,13 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Debug, Default)]
+pub struct UmaMoeSearchFilter {
+    pub blue_group: i32,
+    pub min_blue_stars: i32,
+    pub white_keyword: String,
+}
+
 pub struct UmaMoeClient {
     cache_file: PathBuf,
     friend_cache_file: PathBuf,
@@ -100,6 +107,17 @@ impl UmaMoeClient {
         api_key: &str,
         following_ids: &HashSet<i64>,
     ) -> (Vec<UmaMoeCandidate>, String) {
+        self.search_rental_parents_with_filter(master, runner, api_key, following_ids, None)
+    }
+
+    pub fn search_rental_parents_with_filter(
+        &self,
+        master: &MasterData,
+        runner: &RunnerPlan,
+        api_key: &str,
+        following_ids: &HashSet<i64>,
+        filter: Option<&UmaMoeSearchFilter>,
+    ) -> (Vec<UmaMoeCandidate>, String) {
         let key = api_key.trim();
         if key.is_empty() {
             return (Vec::new(), i18n::t("umamoe.err_no_key_settings"));
@@ -138,9 +156,52 @@ impl UmaMoeClient {
         let pink_strict = make_spark_range(target_pink_group, min_pink_stars, 9);
         let pink_any = make_spark_range(target_pink_group, 1, 9);
 
-        let blue_group = if cat == 3 || cat == 2 { 2 } else { 3 };
-        let blue_label = if blue_group == 2 { "Stamina" } else { "Power" };
-        let blue_strict = make_spark_range(blue_group, 6, 9);
+        let custom_blue = filter.map(|f| f.blue_group).unwrap_or(0);
+        let blue_group = if (1..=5).contains(&custom_blue) {
+            custom_blue
+        } else if cat == 3 || cat == 2 {
+            2
+        } else {
+            3
+        };
+        let min_blue = filter
+            .map(|f| f.min_blue_stars)
+            .filter(|&v| v > 0)
+            .unwrap_or(6)
+            .clamp(3, 9);
+        let blue_label = match blue_group {
+            1 => "Speed",
+            2 => "Stamina",
+            3 => "Power",
+            4 => "Guts",
+            5 => "Wit",
+            _ => "Power",
+        };
+        let blue_strict = make_spark_range(blue_group, min_blue, 9);
+
+        let mut white_groups: Vec<i32> = Vec::new();
+        if let Some(kw) = filter.map(|f| f.white_keyword.trim()).filter(|s| !s.is_empty()) {
+            let kw_low = kw.to_lowercase();
+            for mf in master.factors.values() {
+                if mf.factor_type >= 4 && mf.name.to_lowercase().contains(&kw_low) {
+                    if !white_groups.contains(&mf.factor_group_id) {
+                        white_groups.push(mf.factor_group_id);
+                        if white_groups.len() >= 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let white_sparks_param = if !white_groups.is_empty() {
+            white_groups
+                .iter()
+                .map(|&g| make_spark_range(g, 1, 3))
+                .collect::<Vec<_>>()
+                .join(",")
+        } else {
+            String::new()
+        };
 
         let mut excl = vec![runner.card_id.to_string()];
         if let Some(p1) = &runner.parents.parent_1 {
@@ -152,6 +213,9 @@ impl UmaMoeClient {
         let mut q1 = base_query(runner.card_id, &excl);
         q1.push(("pink_sparks".into(), pink_strict.clone()));
         q1.push(("blue_sparks".into(), blue_strict));
+        if !white_sparks_param.is_empty() {
+            q1.push(("white_sparks".into(), white_sparks_param));
+        }
 
         let mut q2 = base_query(runner.card_id, &excl);
         q2.push(("pink_sparks".into(), pink_strict));
@@ -164,7 +228,7 @@ impl UmaMoeClient {
         q4.push(("min_win_count".into(), "6".into()));
 
         let tiers = [
-            (format!("{} ≥ {}★ + {} ≥ 6★", target_pink_label, min_pink_stars, blue_label), q1),
+            (format!("{} ≥ {}★ + {} ≥ {}★", target_pink_label, min_pink_stars, blue_label, min_blue), q1),
             (i18n::tf("umamoe.tier2_label", &[target_pink_label, &min_pink_stars.to_string()]), q2),
             (format!("{} ≥ 1★ + White ≥ 4", target_pink_label), q3),
             (i18n::t("umamoe.tier4_label"), q4),

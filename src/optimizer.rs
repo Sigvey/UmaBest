@@ -1,7 +1,8 @@
 use crate::affinity::AffinityCalculator;
-use crate::deck_opt::{BaseDeckPool, SupportDeckOptimizer};
+use crate::deck_opt::{build_populated_deck_card_entry, compute_card_intrinsic_score, BaseDeckPool, SupportDeckOptimizer};
 use crate::friend_audit::analyze_friends;
 use crate::i18n;
+use crate::master_db::compute_support_effects;
 use crate::models::*;
 use crate::parent_opt::{
     build_parent_plan, get_pink_distance_factor_name, get_pink_surface_factor_name, required_stars_for_aptitude,
@@ -279,7 +280,7 @@ where
         detail: "15 slots".to_string(),
     });
 
-    let assigned = solve_global_assignment(&pool, pinned, config.prefer_style_diversity);
+    let assigned = solve_global_assignment(&pool, pinned, &config.style_overrides, config.prefer_style_diversity);
 
     let deck_opt = SupportDeckOptimizer::new(master);
     let mut affinity = AffinityCalculator::new(master);
@@ -304,10 +305,19 @@ where
             ..Default::default()
         };
 
+        let mut eff_styles = [1_i32; 3];
         let mut style_counts: HashMap<i32, i32> = HashMap::new();
         for slot in 0..3 {
             if let Some(ce) = &assigned[cat][slot] {
-                *style_counts.entry(ce.style_id).or_insert(0) += 1;
+                let slot_key = format!("{}_{}", cp.category_id, slot);
+                let eff_st_id = config
+                    .style_overrides
+                    .get(&slot_key)
+                    .copied()
+                    .filter(|s| (1..=4).contains(s))
+                    .unwrap_or(ce.style_id);
+                eff_styles[slot] = eff_st_id;
+                *style_counts.entry(eff_st_id).or_insert(0) += 1;
             }
         }
 
@@ -316,6 +326,7 @@ where
 
         for slot in 0..3 {
             let Some(ce) = &assigned[cat][slot] else { continue };
+            let eff_style = eff_styles[slot];
             slot_done += 1;
             on_progress(OptProgress {
                 fraction: 0.76 + 0.14 * (slot_done as f32 / 15.0),
@@ -329,12 +340,12 @@ where
             let cached_moe = uma_moe_cache_by_slot.get(&slot_key).map(|v| v.as_slice());
 
             let mc = ce.card.master.as_ref().unwrap();
-            let parents = build_parent_plan(master, &mut affinity, mc, account, cat, ce.style_id, sel_p1, cached_moe, sel_p2);
-            let has_clash = style_counts.get(&ce.style_id).copied().unwrap_or(0) > 1;
+            let parents = build_parent_plan(master, &mut affinity, mc, account, cat, eff_style, sel_p1, cached_moe, sel_p2);
+            let has_clash = style_counts.get(&eff_style).copied().unwrap_or(0) > 1;
 
             let base_surf = mc.get_surface_aptitude(cat);
             let base_dist = mc.get_distance_aptitude(cat);
-            let base_st = mc.get_style_aptitude(ce.style_id);
+            let base_st = mc.get_style_aptitude(eff_style);
             let eff_surf = base_surf.max(7);
             let eff_dist = base_dist.max(7);
             let eff_st = base_st.max(7);
@@ -350,7 +361,7 @@ where
                     ce.card.rarity,
                     account,
                     cat,
-                    ce.style_id,
+                    eff_style,
                     Some(&sc_obj),
                     Some(&mut deck_pool_cache),
                     true,
@@ -366,14 +377,14 @@ where
                     Some(&sc_obj),
                 );
                 let proj_wit = proj_stats.get("Wit").copied().unwrap_or(900);
-                let rec_skills = build_recommended_skills(master, ce, &deck, &parents, cat, ce.style_id, proj_wit);
+                let rec_skills = build_recommended_skills(master, ce, &deck, &parents, cat, eff_style, proj_wit);
                 let budget = ((sp_budget as f64) / 168.0).round() as i32;
-                let eval_list = evaluate_sp_budgeted_skills(master, &rec_skills, sp_budget, &deck, cat, ce.style_id, proj_wit, ce.card.rarity);
+                let eval_list = evaluate_sp_budgeted_skills(master, &rec_skills, sp_budget, &deck, cat, eff_style, proj_wit, ce.card.rarity);
                 let has_conc = has_concentration_skill(&eval_list);
 
                 let mut bd = compute_runner_score(
                     cat,
-                    ce.style_id,
+                    eff_style,
                     eff_surf,
                     eff_dist,
                     eff_st,
@@ -464,7 +475,7 @@ where
             let diff_vs_latest = (chosen.breakdown.multiplied_total_pts - latest_pts).round();
 
             let u_sk_icon = master.skills.get(&mc.unique_skill_id).map(|s| s.icon_id).unwrap_or(0);
-            let u_eval = evaluate_skill(master, mc.unique_skill_id, cat, ce.style_id, win_wit, ce.card.rarity, ce.card.rarity.max(3));
+            let u_eval = evaluate_skill(master, mc.unique_skill_id, cat, eff_style, win_wit, ce.card.rarity, ce.card.rarity.max(3));
 
             let rp = RunnerPlan {
                 slot_key: slot_key.clone(),
@@ -478,8 +489,8 @@ where
                 chara_name: ce.card.chara_name.clone(),
                 rarity: ce.card.rarity,
                 talent_level: ce.card.talent_level,
-                style_id: ce.style_id,
-                style_name: style_name_en(ce.style_id).to_string(),
+                style_id: eff_style,
+                style_name: style_name_en(eff_style).to_string(),
                 surface_apt: aptitude_letter(base_surf).to_string(),
                 distance_apt: aptitude_letter(base_dist).to_string(),
                 style_apt: aptitude_letter(base_st).to_string(),
@@ -489,13 +500,13 @@ where
                 unique_skill_name: ce.unique_name.clone(),
                 unique_reliability: (u_eval.effective_proc_prob * 100.0).round(),
                 awakening_notes: ce.awakening_notes.clone(),
-                awakening_unlock_items: build_locked_awakening_items(master, &ce.card, cat, ce.style_id, win_wit),
+                awakening_unlock_items: build_locked_awakening_items(master, &ce.card, cat, eff_style, win_wit),
                 deck: win_deck.clone(),
                 parents,
                 all_aptitudes: build_all_aptitudes(mc),
                 target_stats: build_target_stats(cat, win_scen),
                 projected_stats: win_stats.clone(),
-                target_skills: collect_target_skills(master, ce, win_deck, cat, ce.style_id),
+                target_skills: collect_target_skills(master, ce, win_deck, cat, eff_style),
                 recommended_skills: chosen.rec_skills.clone(),
                 score_breakdown: chosen.breakdown.clone(),
                 expected_tt_score: chosen.breakdown.multiplied_total_pts,
@@ -515,8 +526,11 @@ where
             cat_runners.push(rp);
         }
 
-        let any_slot0_pinned = pinned.contains_key(&format!("{}_0", cp.category_id));
-        if !any_slot0_pinned && cat_runners.len() > 1 {
+        let any_slot_locked = (0..3).any(|s| {
+            let k = format!("{}_{}", cp.category_id, s);
+            pinned.contains_key(&k) || config.style_overrides.contains_key(&k)
+        });
+        if !any_slot_locked && cat_runners.len() > 1 {
             cat_runners.sort_by(|a, b| b.expected_tt_score.total_cmp(&a.expected_tt_score));
             for (s, rn) in cat_runners.iter_mut().enumerate() {
                 rn.slot_index = s;
@@ -751,6 +765,7 @@ where
     });
 
     plan.upgrade_priorities = build_upgrade_priorities(&plan);
+    plan.support_lb_spikes = compute_support_lb_spikes(master, account);
     analyze_friends(account, &mut plan);
 
     on_progress(OptProgress {
@@ -912,6 +927,7 @@ fn evaluate_card_for_slot(
 fn solve_global_assignment(
     pool: &[[Vec<CandidateEval>; 5]; 5],
     pinned: &HashMap<String, i32>,
+    style_overrides: &HashMap<String, i32>,
     prefer_diversity: bool,
 ) -> [[Option<CandidateEval>; 3]; 5] {
     let mut result: [[Option<CandidateEval>; 3]; 5] = Default::default();
@@ -931,11 +947,26 @@ fn solve_global_assignment(
         for sl in 0..3 {
             let key = format!("{}_{}", cat_id, sl);
             if let Some(&pin_card_id) = pinned.get(&key) {
+                let forced_st = style_overrides.get(&key).copied().filter(|s| (1..=4).contains(s));
                 let mut best_pin: Option<&CandidateEval> = None;
                 for s in 1..=4 {
-                    for ce in &pool[cat][s] {
+                    if let Some(fst) = forced_st {
+                        if s != fst {
+                            continue;
+                        }
+                    }
+                    for ce in &pool[cat][s as usize] {
                         if ce.card.card_id == pin_card_id && best_pin.is_none_or(|b| ce.score > b.score) {
                             best_pin = Some(ce);
+                        }
+                    }
+                }
+                if best_pin.is_none() {
+                    for s in 1..=4 {
+                        for ce in &pool[cat][s] {
+                            if ce.card.card_id == pin_card_id && best_pin.is_none_or(|b| ce.score > b.score) {
+                                best_pin = Some(ce);
+                            }
                         }
                     }
                 }
@@ -1296,6 +1327,7 @@ fn build_current_veterans_team(
             };
             let has_clash = style_counts.get(&ve.style_id).copied().unwrap_or(0) > 1;
             let final_ve = score_veteran(master, v, cat, ve.style_id, surf, dist, st_apt, has_clash, false, search_mult);
+            let (skill_details, dead_skill_count) = build_veteran_skill_details(master, v, cat, ve.style_id);
             let entry = CurrentRunnerEntry {
                 category_index: cat,
                 category_name: i18n::category_name(cat),
@@ -1315,6 +1347,8 @@ fn build_current_veterans_team(
                 distance_apt: aptitude_letter(dist).to_string(),
                 style_apt: aptitude_letter(st_apt).to_string(),
                 skill_count: v.skill_ids.len() as i32,
+                dead_skill_count,
+                skill_details,
                 estimated_tt_score: final_ve.breakdown.multiplied_total_pts,
                 score_breakdown: final_ve.breakdown,
                 warnings: final_ve.warnings,
@@ -1531,12 +1565,36 @@ fn build_recommended_skills(
     style_id: i32,
     wit: i32,
 ) -> Vec<RecommendedSkillItem> {
+    build_recommended_skills_for_card(
+        master,
+        ce.card.master.as_ref(),
+        ce.card.rarity,
+        ce.card.talent_level,
+        deck,
+        parents,
+        cat,
+        style_id,
+        wit,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_recommended_skills_for_card(
+    master: &MasterData,
+    mc_opt: Option<&MasterCard>,
+    rarity: i32,
+    talent_level: i32,
+    deck: &SupportDeckPlan,
+    parents: &ParentPairPlan,
+    cat: usize,
+    style_id: i32,
+    wit: i32,
+) -> Vec<RecommendedSkillItem> {
     let mut result = Vec::new();
     let mut seen_ids = HashSet::new();
-    let rarity = ce.card.rarity;
     let u_lv = rarity.max(3);
 
-    if let Some(mc) = &ce.card.master {
+    if let Some(mc) = mc_opt {
         if mc.unique_skill_id > 0 {
             let src = i18n::t("opt.skill_src_own_unique");
             add_skill_item(master, &mut result, &mut seen_ids, mc.unique_skill_id, "rainbow", &src, false, cat, style_id, wit, rarity, u_lv, true, true);
@@ -1560,9 +1618,9 @@ fn build_recommended_skills(
     }
 
     let mut evolved_ranks = HashSet::new();
-    if let Some(mc) = &ce.card.master {
+    if let Some(mc) = mc_opt {
         for ev in &mc.evolved_skills {
-            let locked = ev.need_rank > ce.card.talent_level;
+            let locked = ev.need_rank > talent_level;
             let before = result.len();
             let src = i18n::tf("opt.skill_src_evo", &[&ev.need_rank.to_string()]);
             add_skill_item(master, &mut result, &mut seen_ids, ev.skill_id, "pink", &src, locked, cat, style_id, wit, rarity, 1, false, false);
@@ -1575,13 +1633,13 @@ fn build_recommended_skills(
     let mut gold_pool = Vec::new();
     let mut white_pool = Vec::new();
 
-    if let Some(mc) = &ce.card.master {
+    if let Some(mc) = mc_opt {
         for aw in &mc.awakening_skills {
             let is_gold = master.skills.get(&aw.skill_id).is_some_and(|s| s.rarity == 2);
             if is_gold && evolved_ranks.contains(&aw.need_rank) {
                 continue;
             }
-            let locked = aw.need_rank > ce.card.talent_level;
+            let locked = aw.need_rank > talent_level;
             let dest = if is_gold { &mut gold_pool } else { &mut white_pool };
             let src = i18n::tf("opt.skill_src_awake", &[&aw.need_rank.to_string()]);
             add_skill_item(master, dest, &mut seen_ids, aw.skill_id, if is_gold { "gold" } else { "white" }, &src, locked, cat, style_id, wit, rarity, 1, false, false);
@@ -2111,4 +2169,495 @@ fn compute_max_owned_pink(acc: &AccountData) -> HashMap<String, i32> {
         }
     }
     max
+}
+
+pub fn compute_support_lb_spikes(master: &MasterData, account: &AccountData) -> Vec<SupportLbSpike> {
+    let mut spikes = Vec::new();
+    for osc in &account.owned_supports {
+        if osc.limit_break >= 4 {
+            continue;
+        }
+        let Some(msc) = master.support_cards.get(&osc.support_card_id) else {
+            continue;
+        };
+        if msc.rarity < 2 {
+            continue;
+        }
+        let cur_lb = osc.limit_break.clamp(0, 3);
+        let next_lb = cur_lb + 1;
+        let cur_lv = max_level_for_support(msc.rarity, cur_lb);
+        let next_lv = max_level_for_support(msc.rarity, next_lb);
+
+        let cur_st = compute_support_effects(msc, cur_lv);
+        let next_st = compute_support_effects(msc, next_lv);
+        let sid = master.latest_scenario_id.max(5);
+        let cur_score = compute_card_intrinsic_score(&cur_st, sid, false, cur_lb, 0.0);
+        let next_score = compute_card_intrinsic_score(&next_st, sid, false, next_lb, 0.0);
+
+        let min_threshold = if msc.rarity == 3 { 95.0 } else { 105.0 };
+        if next_score < min_threshold || cur_score <= 1.0 {
+            continue;
+        }
+        let jump_pct = (((next_score - cur_score) / cur_score) * 100.0).round() as i32;
+
+        let unique_unlocked = msc
+            .unique_effect
+            .as_ref()
+            .is_some_and(|u| u.unlock_level > cur_lv && u.unlock_level <= next_lv);
+        let spec_jump = next_st.specialty_priority - cur_st.specialty_priority;
+        let te_jump = next_st.training_eff - cur_st.training_eff;
+        let friend_jump = next_st.friendship_bonus - cur_st.friendship_bonus;
+        let sp_unlock = cur_st.skill_point_bonus < 0.5 && next_st.skill_point_bonus >= 1.0;
+        let race_jump = next_st.race_bonus - cur_st.race_bonus;
+
+        let qualifies = (unique_unlocked && jump_pct >= 16)
+            || (spec_jump >= 35.0 && jump_pct >= 14)
+            || (te_jump >= 10.0 && jump_pct >= 14)
+            || (friend_jump >= 15.0 && jump_pct >= 14)
+            || (sp_unlock && jump_pct >= 15)
+            || jump_pct >= 28;
+        if !qualifies {
+            continue;
+        }
+
+        let mut highlights = Vec::new();
+        if unique_unlocked {
+            highlights.push(i18n::t("lb_spike.hl_unique"));
+        }
+        if spec_jump >= 35.0 {
+            highlights.push(i18n::tf(
+                "lb_spike.hl_spec",
+                &[
+                    &(cur_st.specialty_priority.round() as i32).to_string(),
+                    &(next_st.specialty_priority.round() as i32).to_string(),
+                ],
+            ));
+        }
+        if te_jump >= 10.0 {
+            highlights.push(i18n::tf(
+                "lb_spike.hl_te",
+                &[
+                    &(cur_st.training_eff.round() as i32).to_string(),
+                    &(next_st.training_eff.round() as i32).to_string(),
+                ],
+            ));
+        }
+        if friend_jump >= 15.0 {
+            highlights.push(i18n::tf(
+                "lb_spike.hl_friend",
+                &[
+                    &(cur_st.friendship_bonus.round() as i32).to_string(),
+                    &(next_st.friendship_bonus.round() as i32).to_string(),
+                ],
+            ));
+        }
+        if sp_unlock {
+            highlights.push(i18n::tf(
+                "lb_spike.hl_sp",
+                &[&(next_st.skill_point_bonus.round() as i32).to_string()],
+            ));
+        }
+        if race_jump >= 10.0 {
+            highlights.push(i18n::tf(
+                "lb_spike.hl_race",
+                &[
+                    &(cur_st.race_bonus.round() as i32).to_string(),
+                    &(next_st.race_bonus.round() as i32).to_string(),
+                ],
+            ));
+        }
+
+        spikes.push(SupportLbSpike {
+            support_card_id: msc.support_card_id,
+            name: msc.full_name.clone(),
+            type_name: msc.type_name().to_string(),
+            rarity_label: rarity_label(msc.rarity).to_string(),
+            cur_lb,
+            next_lb,
+            cur_level: cur_lv,
+            next_level: next_lv,
+            cur_score: (cur_score * 10.0).round() / 10.0,
+            next_score: (next_score * 10.0).round() / 10.0,
+            jump_pct,
+            highlights,
+        });
+    }
+
+    spikes.sort_by(|a, b| {
+        b.jump_pct
+            .cmp(&a.jump_pct)
+            .then_with(|| (b.next_score - b.cur_score).total_cmp(&(a.next_score - a.cur_score)))
+    });
+    spikes.truncate(8);
+    spikes
+}
+
+fn build_veteran_skill_details(
+    master: &MasterData,
+    v: &TrainedChara,
+    cat: usize,
+    style_id: i32,
+) -> (Vec<VeteranSkillAuditItem>, i32) {
+    let mut list = Vec::with_capacity(v.skill_ids.len());
+    let mut dead_cnt = 0;
+
+    for &sk_id in &v.skill_ids {
+        let lv = v.skill_levels.get(&sk_id).copied().unwrap_or(1);
+        let se = evaluate_skill(master, sk_id, cat, style_id, v.wiz, v.rarity, lv);
+        let ms = master.skills.get(&sk_id);
+        let rarity = ms.map(|s| s.rarity).unwrap_or(1);
+        let color_tier = if se.is_native_unique {
+            "rainbow"
+        } else if se.is_evolved_pink || rarity >= 6 {
+            "pink"
+        } else if rarity == 2 {
+            "gold"
+        } else {
+            "white"
+        }
+        .to_string();
+
+        let is_low_proc = se.is_compatible && !se.is_native_unique && se.effective_proc_prob < 0.35;
+        let is_dead = !se.is_compatible || se.is_sp_trap || is_low_proc;
+        if is_dead {
+            dead_cnt += 1;
+        }
+        let status_note = if !se.is_compatible {
+            i18n::t("vet.skill.incompatible")
+        } else if se.is_sp_trap {
+            i18n::t("vet.skill.sp_trap")
+        } else if is_low_proc {
+            i18n::t("vet.skill.low_proc")
+        } else {
+            String::new()
+        };
+
+        let mut tmp_item = RecommendedSkillItem {
+            skill_id: sk_id,
+            name: ms.map(|s| s.name.clone()).unwrap_or_else(|| master.get_skill_name(sk_id)),
+            description: ms.map(|s| s.description.clone()).unwrap_or_default(),
+            rarity,
+            color_tier: color_tier.clone(),
+            reliability_pct: (se.reliability * 100.0).round() as i32,
+            expected_tt_score: se.expected_tt_score.round() as i32,
+            ..Default::default()
+        };
+        populate_skill_item(&mut tmp_item, ms, Some(&se));
+
+        list.push(VeteranSkillAuditItem {
+            skill_id: sk_id,
+            icon_id: tmp_item.icon_id,
+            name: tmp_item.name,
+            color_tier,
+            skill_type_label: tmp_item.skill_type_label,
+            is_compatible: se.is_compatible,
+            is_sp_trap: se.is_sp_trap,
+            is_dead,
+            reliability_pct: tmp_item.reliability_pct,
+            expected_tt_pts: tmp_item.expected_tt_score,
+            status_note,
+            effects_text: tmp_item.effects_text,
+            conditions_text: tmp_item.conditions_text,
+            human_description: tmp_item.human_description,
+            description: tmp_item.description,
+        });
+    }
+
+    list.sort_by(|a, b| {
+        b.is_dead
+            .cmp(&a.is_dead)
+            .then_with(|| b.expected_tt_pts.cmp(&a.expected_tt_pts))
+    });
+    (list, dead_cnt)
+}
+
+pub fn simulate_what_if_build(
+    master: &MasterData,
+    account: &AccountData,
+    run: &RunnerPlan,
+    style_override: Option<i32>,
+    card_swaps: &HashMap<usize, (i32, bool)>,
+    base_team_mult: f64,
+) -> WhatIfBuildResult {
+    let eff_style = style_override.filter(|s| (1..=4).contains(s)).unwrap_or(run.style_id);
+    let cat = run.category_index;
+    let scen = master.get_scenario(run.scenario_id);
+    let mc = master.cards.get(&run.card_id);
+
+    let mut deck_cards: Vec<DeckCardEntry> = Vec::with_capacity(run.deck.cards.len());
+    let mut sim_cards: Vec<SimCard> = Vec::with_capacity(run.deck.cards.len());
+    let mut rec_hint_power = 0.0;
+
+    for (idx, orig) in run.deck.cards.iter().enumerate() {
+        let (dc, sc) = if let Some(&(rep_id, is_borrow)) = card_swaps.get(&idx) {
+            if let Some(msc) = master.support_cards.get(&rep_id) {
+                let (lb, lv) = if is_borrow {
+                    (4, 50)
+                } else if let Some(osc) = account.owned_support_by_id.get(&rep_id) {
+                    (osc.limit_break, osc.level)
+                } else {
+                    (0, max_level_for_support(msc.rarity, 0))
+                };
+                build_populated_deck_card_entry(master, msc, lb, lv, is_borrow, cat, eff_style, scen, account)
+            } else {
+                let st_opt = master
+                    .support_cards
+                    .get(&orig.support_card_id)
+                    .map(|m| compute_support_effects(m, orig.level));
+                (orig.clone(), SimCard::from_deck_entry(orig, st_opt.as_ref()))
+            }
+        } else {
+            let st_opt = master
+                .support_cards
+                .get(&orig.support_card_id)
+                .map(|m| compute_support_effects(m, orig.level));
+            (orig.clone(), SimCard::from_deck_entry(orig, st_opt.as_ref()))
+        };
+
+        if let Some(msc) = master.support_cards.get(&dc.support_card_id) {
+            for &sk_id in msc.event_skill_ids.iter().chain(msc.hint_skill_ids.iter()) {
+                let ev = evaluate_skill_default(master, sk_id, cat, eff_style);
+                if ev.is_compatible && ev.is_recovery {
+                    rec_hint_power += if ev.is_gold_or_evolved { 70.0 } else { 25.0 };
+                }
+            }
+        }
+        deck_cards.push(dc);
+        sim_cards.push(sc);
+    }
+
+    let mut mod_deck = run.deck.clone();
+    mod_deck.cards = deck_cards.clone();
+    mod_deck.borrow_card = deck_cards.iter().find(|c| c.is_borrow).cloned();
+
+    let blues = parse_blue_sparks(run.parents.parent_1.as_ref(), run.parents.selected_rental_parent_2.as_ref(), cat);
+    let sim = simulate_career(&sim_cards, mc, run.rarity, blues, cat, scen, rec_hint_power);
+
+    let mut stats = HashMap::new();
+    let names = ["Speed", "Stamina", "Power", "Guts", "Wit"];
+    let mut delta_stats = HashMap::new();
+    for (i, &k) in names.iter().enumerate() {
+        stats.insert(k.to_string(), sim.stats[i]);
+        let old_v = run.projected_stats.get(k).copied().unwrap_or(sim.stats[i]);
+        delta_stats.insert(k.to_string(), sim.stats[i] - old_v);
+    }
+
+    let proj_wit = sim.stats[4];
+    let rec_skills = build_recommended_skills_for_card(
+        master,
+        mc,
+        run.rarity,
+        run.talent_level,
+        &mod_deck,
+        &run.parents,
+        cat,
+        eff_style,
+        proj_wit,
+    );
+    let eval_list = evaluate_sp_budgeted_skills(master, &rec_skills, sim.sp_budget, &mod_deck, cat, eff_style, proj_wit, run.rarity);
+    let has_conc = has_concentration_skill(&eval_list);
+
+    let base_surf = mc.map(|m| m.get_surface_aptitude(cat)).unwrap_or(7).max(7);
+    let base_dist = mc.map(|m| m.get_distance_aptitude(cat)).unwrap_or(7).max(7);
+    let base_st = mc.map(|m| m.get_style_aptitude(eff_style)).unwrap_or(7).max(7);
+
+    let bd = compute_runner_score(
+        cat,
+        eff_style,
+        base_surf,
+        base_dist,
+        base_st,
+        sim.stats[0],
+        sim.stats[1],
+        sim.stats[2],
+        sim.stats[3],
+        proj_wit,
+        &eval_list,
+        has_conc,
+        run.score_breakdown.has_style_clash,
+        run.is_ace,
+        base_team_mult,
+        0.0,
+        0.0,
+    );
+    let mult = compute_additive_multiplier(base_team_mult, run.is_ace);
+    let hi_tt = (bd.base_total_pts * HIGHROLL_BASE_FACTOR * mult).round();
+    let rank_score = estimate_runner_rank_score(master, &stats, &eval_list, run.rarity, run.rarity.max(3));
+
+    WhatIfBuildResult {
+        style_id: eff_style,
+        style_name: style_name_en(eff_style).to_string(),
+        stats,
+        delta_stats,
+        sp_budget: sim.sp_budget,
+        rank_score,
+        delta_rank: rank_score - run.projected_rank_score,
+        tt_score: hi_tt,
+        delta_tt: (hi_tt - run.expected_tt_score).round(),
+        wit_proc_pct: bd.projected_wit_proc_pct,
+        expected_procs: bd.expected_skill_procs,
+        deck_cards,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_eff(typ: i32, lv0: i32, lv35: i32, lv40: i32, lv45: i32, lv50: i32) -> SupportEffectRow {
+        SupportEffectRow {
+            effect_type: typ,
+            init: lv0,
+            lv5: lv0,
+            lv10: lv0,
+            lv15: lv0,
+            lv20: lv0,
+            lv25: lv0,
+            lv30: lv0,
+            lv35,
+            lv40,
+            lv45,
+            lv50,
+        }
+    }
+
+    #[test]
+    fn lb_spike_detects_major_breakthrough_and_ignores_minor_gain() {
+        let mut master = MasterData::default();
+        master.latest_scenario_id = 5;
+
+        // Card A (30901): Massive Lv45 breakthrough (Specialty 0 -> 80, Training Eff 5 -> 15, Unique Lv45)
+        let card_a = MasterSupportCard {
+            support_card_id: 30901,
+            chara_id: 1001,
+            rarity: 3,
+            command_type: 1,
+            command_id: 101,
+            support_card_type: 1,
+            full_name: "[Test Spike] Card A".into(),
+            effects: vec![
+                mk_eff(1, 20, 20, 20, 35, 35),
+                mk_eff(8, 5, 5, 5, 15, 15),
+                mk_eff(19, 0, 0, 0, 80, 80),
+                mk_eff(14, 25, 25, 25, 25, 25),
+            ],
+            unique_effect: Some(SupportUniqueEffect {
+                unlock_level: 45,
+                type_0: 3,
+                value_0: 1,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // Card B (30902): Flat tiny upgrade LB2 -> LB3 (+5% mood only)
+        let card_b = MasterSupportCard {
+            support_card_id: 30902,
+            chara_id: 1002,
+            rarity: 3,
+            command_type: 1,
+            command_id: 101,
+            support_card_type: 1,
+            full_name: "[Test Flat] Card B".into(),
+            effects: vec![
+                mk_eff(1, 30, 30, 30, 30, 30),
+                mk_eff(8, 10, 10, 10, 10, 10),
+                mk_eff(19, 60, 60, 60, 60, 60),
+                mk_eff(2, 20, 20, 25, 30, 35),
+            ],
+            ..Default::default()
+        };
+        master.support_cards.insert(30901, card_a);
+        master.support_cards.insert(30902, card_b);
+
+        let mut acc = AccountData::default();
+        acc.owned_supports = vec![
+            OwnedSupportCard { support_card_id: 30901, limit_break: 2, level: 40, ..Default::default() },
+            OwnedSupportCard { support_card_id: 30902, limit_break: 2, level: 40, ..Default::default() },
+        ];
+
+        let spikes = compute_support_lb_spikes(&master, &acc);
+        assert_eq!(spikes.len(), 1, "only major breakthrough Card A should trigger: {:?}", spikes);
+        assert_eq!(spikes[0].support_card_id, 30901);
+        assert!(spikes[0].jump_pct >= 20);
+    }
+
+    #[test]
+    fn what_if_sandbox_evaluates_swaps_and_style() {
+        let mut master = MasterData::default();
+        master.latest_scenario_id = 5;
+        master.scenarios.insert(
+            5,
+            MasterScenario {
+                scenario_id: 5,
+                cap_speed: 1500,
+                cap_stamina: 1400,
+                cap_power: 1500,
+                cap_guts: 1300,
+                cap_wit: 1300,
+                ..Default::default()
+            },
+        );
+        let strong_card = MasterSupportCard {
+            support_card_id: 30910,
+            chara_id: 1010,
+            rarity: 3,
+            command_type: 1,
+            command_id: 101,
+            support_card_type: 1,
+            full_name: "Strong Speed".into(),
+            effects: vec![
+                mk_eff(1, 25, 35, 35, 35, 35),
+                mk_eff(8, 10, 15, 15, 15, 15),
+                mk_eff(19, 50, 80, 80, 80, 80),
+            ],
+            ..Default::default()
+        };
+        let weak_card = MasterSupportCard {
+            support_card_id: 30911,
+            chara_id: 1011,
+            rarity: 3,
+            command_type: 1,
+            command_id: 101,
+            support_card_type: 1,
+            full_name: "Weak Speed".into(),
+            effects: vec![mk_eff(1, 5, 5, 5, 5, 5)],
+            ..Default::default()
+        };
+        master.support_cards.insert(30910, strong_card);
+        master.support_cards.insert(30911, weak_card);
+
+        let mut acc = AccountData::default();
+        acc.owned_supports.push(OwnedSupportCard { support_card_id: 30910, limit_break: 4, level: 50, ..Default::default() });
+        acc.owned_support_by_id.insert(30910, acc.owned_supports[0].clone());
+
+        let mut proj_stats = HashMap::new();
+        for k in ["Speed", "Stamina", "Power", "Guts", "Wit"] {
+            proj_stats.insert(k.to_string(), 900);
+        }
+        let mut run = RunnerPlan {
+            card_id: 100101,
+            rarity: 3,
+            talent_level: 5,
+            style_id: 1,
+            scenario_id: 5,
+            category_index: 1,
+            expected_tt_score: 70000.0,
+            projected_stats: proj_stats,
+            ..Default::default()
+        };
+        run.deck.cards = vec![DeckCardEntry {
+            support_card_id: 30911,
+            type_name: "Speed".into(),
+            level: 30,
+            limit_break: 0,
+            ..Default::default()
+        }];
+
+        let mut swaps = HashMap::new();
+        swaps.insert(0, (30910, false));
+        let res = simulate_what_if_build(&master, &acc, &run, Some(2), &swaps, 2.0);
+        assert_eq!(res.style_id, 2);
+        assert_eq!(res.deck_cards[0].support_card_id, 30910);
+        assert!(res.stats["Speed"] > 900);
+    }
 }

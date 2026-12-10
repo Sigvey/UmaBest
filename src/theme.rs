@@ -264,87 +264,104 @@ pub const LIGHT_PALETTE: Palette = Palette {
     mode: ThemeMode::Light,
 
     panel_bg: Color32::from_rgb(230, 205, 190),      // #E6CDBE
-    topbar_bg: Color32::from_rgb(221, 192, 174),     // #DDC0AE
-    card_bg: Color32::from_rgb(245, 233, 226),       // #F5E9E2
-    subcard_bg: Color32::from_rgb(237, 224, 215),    // #EDE0D7
-    inset_bg: Color32::from_rgb(226, 207, 195),      // #E2CFC3
-    modal_bg: Color32::from_rgb(243, 230, 221),      // #F3E6DD
-    popover_bg: Color32::from_rgb(247, 236, 229),    // #F7ECE5
-    log_bg: Color32::from_rgb(247, 239, 234),        // #F7EFEA
-    backdrop: rgba(66, 55, 55, 140),
-    borrow_card_bg: Color32::from_rgb(242, 219, 215),
-    selected_card_bg: Color32::from_rgb(219, 238, 224),
-    drop_idle_bg: Color32::from_rgb(234, 214, 202),
-    drop_ok_bg: Color32::from_rgb(216, 236, 221),
-    drop_hover_bg: Color32::from_rgb(200, 230, 209),
-    placeholder_bg: Color32::from_rgb(226, 206, 194),
+    topbar_bg: Color32::from_rgb(216, 185, 166),
+    card_bg: Color32::from_rgb(239, 224, 214),
+    subcard_bg: Color32::from_rgb(230, 205, 190),    // #E6CDBE
+    inset_bg: Color32::from_rgb(217, 188, 170),
+    modal_bg: Color32::from_rgb(237, 224, 215),
+    popover_bg: Color32::from_rgb(242, 229, 220),
+    log_bg: Color32::from_rgb(223, 197, 180),
+    backdrop: rgba(66, 55, 55, 145),
+    borrow_card_bg: Color32::from_rgb(220, 192, 175),
+    selected_card_bg: Color32::from_rgb(214, 184, 166),
+    drop_idle_bg: Color32::from_rgb(222, 193, 175),
+    drop_ok_bg: Color32::from_rgb(213, 181, 162),
+    drop_hover_bg: Color32::from_rgb(204, 169, 148),
+    placeholder_bg: Color32::from_rgb(217, 188, 170),
 
-    border: Color32::from_rgb(201, 173, 156),        // #C9AD9C
-    border_strong: Color32::from_rgb(166, 136, 119), // #A68877
-    placeholder_border: Color32::from_rgb(189, 160, 143),
-    drop_idle_border: Color32::from_rgb(166, 136, 119),
+    border: Color32::from_rgb(191, 161, 144),
+    border_strong: Color32::from_rgb(138, 113, 102),
+    placeholder_border: Color32::from_rgb(168, 139, 123),
+    drop_idle_border: Color32::from_rgb(138, 113, 102),
 
     text_primary: Color32::from_rgb(66, 55, 55),     // #423737
     text_body: Color32::from_rgb(66, 55, 55),        // #423737
     text_secondary: Color32::from_rgb(94, 78, 76),
-    text_muted: Color32::from_rgb(123, 103, 100),
+    text_muted: Color32::from_rgb(122, 101, 98),
     log_text: Color32::from_rgb(66, 55, 55),
-    uql_text: Color32::from_rgb(23, 107, 48),
-    link_text: Color32::from_rgb(23, 107, 48),
-    link_text_alt: Color32::from_rgb(29, 78, 137),
+    uql_text: Color32::from_rgb(33, 149, 68),
+    link_text: Color32::from_rgb(33, 149, 68),
+    link_text_alt: Color32::from_rgb(66, 55, 55),
 
     accent_green: Color32::from_rgb(33, 149, 68),    // #219544
     accent_green_hover: Color32::from_rgb(26, 122, 55),
-    accent_green_text: Color32::from_rgb(23, 107, 48),
+    accent_green_text: Color32::from_rgb(25, 118, 52),
     accent_green_btn_fg: Color32::WHITE,
-    accent_green_soft_bg: Color32::from_rgb(214, 236, 220),
-    accent_green_soft_border: Color32::from_rgb(112, 186, 134),
-    accent_green_pill_bg: Color32::from_rgb(203, 232, 211),
+    accent_green_soft_bg: Color32::from_rgb(223, 197, 180),
+    accent_green_soft_border: Color32::from_rgb(66, 55, 55),
+    accent_green_pill_bg: Color32::from_rgb(215, 188, 170),
 
     accent_red: Color32::from_rgb(162, 63, 60),      // #A23F3C
     accent_red_hover: Color32::from_rgb(138, 50, 47),
     accent_red_text: Color32::from_rgb(142, 46, 43),
     accent_red_btn_fg: Color32::WHITE,
-    accent_red_soft_bg: Color32::from_rgb(240, 214, 212),
-    accent_red_soft_border: Color32::from_rgb(199, 118, 115),
-    accent_red_pill_bg: Color32::from_rgb(238, 208, 206),
+    accent_red_soft_bg: Color32::from_rgb(223, 194, 178),
+    accent_red_soft_border: Color32::from_rgb(162, 63, 60),
+    accent_red_pill_bg: Color32::from_rgb(217, 184, 166),
 
-    danger_bg: Color32::from_rgb(236, 198, 196),
+    danger_bg: Color32::from_rgb(223, 192, 176),
     danger_border: Color32::from_rgb(162, 63, 60),
     danger_fg: Color32::from_rgb(122, 33, 30),
     error_text: Color32::from_rgb(153, 27, 27),
 
-    pill_neutral_bg: Color32::from_rgb(216, 192, 178),
+    pill_neutral_bg: Color32::from_rgb(216, 190, 174),
     pill_neutral_fg: Color32::from_rgb(66, 55, 55),
-    pill_blue_bg: Color32::from_rgb(206, 224, 238),
-    pill_blue_fg: Color32::from_rgb(26, 73, 118),
-    pill_pink_bg: Color32::from_rgb(238, 208, 222),
-    pill_pink_fg: Color32::from_rgb(126, 34, 78),
-    pill_purple_bg: Color32::from_rgb(224, 212, 240),
-    pill_purple_fg: Color32::from_rgb(88, 48, 138),
+    pill_blue_bg: Color32::from_rgb(214, 187, 171),
+    pill_blue_fg: Color32::from_rgb(66, 55, 55),
+    pill_pink_bg: Color32::from_rgb(219, 190, 174),
+    pill_pink_fg: Color32::from_rgb(66, 55, 55),
+    pill_purple_bg: Color32::from_rgb(214, 185, 169),
+    pill_purple_fg: Color32::from_rgb(66, 55, 55),
 
-    btn_sec_bg: Color32::from_rgb(232, 213, 201),
-    btn_sec_border: Color32::from_rgb(176, 148, 132),
+    btn_sec_bg: Color32::from_rgb(222, 195, 178),
+    btn_sec_border: Color32::from_rgb(125, 104, 97),
     btn_sec_fg: Color32::from_rgb(66, 55, 55),
-    tab_active_bg: Color32::from_rgb(205, 231, 212),
-    tab_active_fg: Color32::from_rgb(21, 102, 46),
-    tab_active_border: Color32::from_rgb(33, 149, 68),
-    tab_inactive_bg: Color32::from_rgb(232, 213, 201),
-    tab_inactive_fg: Color32::from_rgb(90, 74, 72),
-    tab_inactive_border: Color32::from_rgb(196, 168, 152),
-    copy_chip_bg: Color32::from_rgb(218, 228, 235),
-    copy_chip_border: Color32::from_rgb(148, 174, 194),
-    copy_chip_fg: Color32::from_rgb(28, 72, 114),
-    skill_chip_bg: Color32::from_rgb(232, 214, 203),
-    skill_chip_hover: Color32::from_rgb(220, 198, 185),
-    skill_chip_border: Color32::from_rgb(180, 152, 136),
+    tab_active_bg: Color32::from_rgb(66, 55, 55),     // #423737
+    tab_active_fg: Color32::from_rgb(245, 234, 226),
+    tab_active_border: Color32::from_rgb(66, 55, 55),
+    tab_inactive_bg: Color32::from_rgb(222, 195, 178),
+    tab_inactive_fg: Color32::from_rgb(66, 55, 55),
+    tab_inactive_border: Color32::from_rgb(168, 139, 123),
+    copy_chip_bg: Color32::from_rgb(66, 55, 55),
+    copy_chip_border: Color32::from_rgb(66, 55, 55),
+    copy_chip_fg: Color32::from_rgb(242, 228, 218),
+    skill_chip_bg: Color32::from_rgb(222, 195, 178),
+    skill_chip_hover: Color32::from_rgb(206, 174, 154),
+    skill_chip_border: Color32::from_rgb(138, 115, 106),
     skill_chip_fg: Color32::from_rgb(66, 55, 55),
     progress_fill: Color32::from_rgb(33, 149, 68),
     progress_fill_alt: Color32::from_rgb(162, 63, 60),
-    progress_track_bg: Color32::from_rgb(218, 193, 178),
-    progress_border: Color32::from_rgb(160, 134, 122),
-    progress_text: Color32::from_rgb(44, 34, 34),
+    progress_track_bg: Color32::from_rgb(66, 55, 55),  // #423737
+    progress_border: Color32::from_rgb(66, 55, 55),
+    progress_text: Color32::from_rgb(245, 234, 226),
 };
+
+pub fn style_pill_colors(style_id: i32) -> (Color32, Color32) {
+    match current_mode() {
+        ThemeMode::Dark => match style_id {
+            1 => (Color32::from_rgb(24, 58, 104), Color32::from_rgb(147, 197, 253)),
+            2 => (Color32::from_rgb(20, 76, 46), Color32::from_rgb(110, 231, 150)),
+            3 => (Color32::from_rgb(104, 58, 16), Color32::from_rgb(253, 186, 116)),
+            _ => (Color32::from_rgb(68, 36, 112), Color32::from_rgb(216, 180, 254)),
+        },
+        ThemeMode::Light => match style_id {
+            1 => (Color32::from_rgb(30, 104, 176), Color32::WHITE),
+            2 => (Color32::from_rgb(33, 149, 68), Color32::WHITE),
+            3 => (Color32::from_rgb(186, 96, 18), Color32::WHITE),
+            _ => (Color32::from_rgb(116, 58, 168), Color32::WHITE),
+        },
+    }
+}
 
 pub fn palette() -> Palette {
     match current_mode() {
@@ -387,29 +404,44 @@ pub fn apply_to_egui(ctx: &egui::Context, mode: ThemeMode) {
 
     v.widgets.hovered.bg_fill = match mode {
         ThemeMode::Dark => Color32::from_rgb(32, 49, 66),
-        ThemeMode::Light => Color32::from_rgb(220, 198, 185),
+        ThemeMode::Light => Color32::from_rgb(213, 183, 164),
     };
     v.widgets.hovered.weak_bg_fill = v.widgets.hovered.bg_fill;
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, p.accent_green_hover);
+    v.widgets.hovered.bg_stroke = match mode {
+        ThemeMode::Dark => Stroke::new(1.0_f32, p.accent_green_hover),
+        ThemeMode::Light => Stroke::new(1.0_f32, Color32::from_rgb(66, 55, 55)),
+    };
     v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     v.widgets.hovered.corner_radius = CornerRadius::same(7);
     v.widgets.hovered.expansion = 0.0_f32;
 
     v.widgets.active.bg_fill = p.tab_active_bg;
     v.widgets.active.weak_bg_fill = p.tab_active_bg;
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, p.accent_green);
-    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
+    v.widgets.active.bg_stroke = match mode {
+        ThemeMode::Dark => Stroke::new(1.0_f32, p.accent_green),
+        ThemeMode::Light => Stroke::new(1.0_f32, Color32::from_rgb(66, 55, 55)),
+    };
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, p.tab_active_fg);
     v.widgets.active.corner_radius = CornerRadius::same(7);
     v.widgets.active.expansion = 0.0_f32;
 
     v.widgets.open.bg_fill = p.btn_sec_bg;
     v.widgets.open.weak_bg_fill = p.btn_sec_bg;
-    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, p.accent_green);
+    v.widgets.open.bg_stroke = match mode {
+        ThemeMode::Dark => Stroke::new(1.0_f32, p.accent_green),
+        ThemeMode::Light => Stroke::new(1.0_f32, Color32::from_rgb(66, 55, 55)),
+    };
     v.widgets.open.fg_stroke = Stroke::new(1.0_f32, p.text_primary);
     v.widgets.open.corner_radius = CornerRadius::same(7);
 
-    v.selection.bg_fill = p.accent_green_soft_bg;
-    v.selection.stroke = Stroke::new(1.0_f32, p.accent_green);
+    v.selection.bg_fill = match mode {
+        ThemeMode::Dark => p.accent_green_soft_bg,
+        ThemeMode::Light => Color32::from_rgb(201, 167, 147),
+    };
+    v.selection.stroke = match mode {
+        ThemeMode::Dark => Stroke::new(1.0_f32, p.accent_green),
+        ThemeMode::Light => Stroke::new(1.0_f32, Color32::from_rgb(66, 55, 55)),
+    };
     v.override_text_color = Some(p.text_body);
 
     style.visuals = v;

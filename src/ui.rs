@@ -3,11 +3,12 @@ use crate::i18n;
 use crate::img_cache::{ImageCache, ImageKey};
 use crate::master_db::load_master_db;
 use crate::models::*;
-use crate::optimizer::{build_optimal_plan, build_optimal_plan_with_progress, OptProgress};
+use crate::optimizer::{build_optimal_plan, build_optimal_plan_with_progress, simulate_what_if_build, OptProgress};
+use crate::score_engine::compute_total_team_multiplier;
 use crate::theme::{self, ThemeMode};
 use crate::umadump_loader::load_account;
 use crate::umadump_runner::UmadumpRunner;
-use crate::umamoe::UmaMoeClient;
+use crate::umamoe::{UmaMoeClient, UmaMoeSearchFilter};
 use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -33,6 +34,13 @@ enum AccountSubTab {
     Cards,
     Supports,
     Veterans,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ModalSubTab {
+    Deck,
+    Skills,
+    Legacy,
 }
 
 pub enum BgMsg {
@@ -234,10 +242,26 @@ pub struct UmaBestApp {
     active_tab: ActiveTab,
     acc_subtab: AccountSubTab,
     modal_slot_key: Option<String>,
+    modal_subtab: ModalSubTab,
+    plan_compact_mode: bool,
+    show_top3_upgrades: bool,
     rental_expanded: bool,
     selected_skill_id: Option<i32>,
     selected_skill_anchor: Option<egui::Rect>,
     skill_popup_height: f32,
+    modal_vet_key: Option<(usize, usize)>,
+    vet_selected_skill_id: Option<i32>,
+    vet_selected_skill_anchor: Option<egui::Rect>,
+    show_lb_spikes_popup: bool,
+    lb_popup_anchor: Option<egui::Rect>,
+    lb_popup_height: f32,
+    whatif_style: Option<i32>,
+    whatif_swaps: HashMap<usize, (i32, bool)>,
+    whatif_cache: Option<WhatIfBuildResult>,
+    whatif_picker_slot: Option<usize>,
+    whatif_picker_search: String,
+    umamoe_filter_blue: i32,
+    umamoe_filter_white: String,
     borrow_search_sc_id: i32,
     borrow_holders: Vec<SupportHolderRow>,
     borrow_status: String,
@@ -346,10 +370,26 @@ impl UmaBestApp {
             active_tab: ActiveTab::Plan,
             acc_subtab: AccountSubTab::Cards,
             modal_slot_key: None,
+            modal_subtab: ModalSubTab::Deck,
+            plan_compact_mode: false,
+            show_top3_upgrades: true,
             rental_expanded: false,
             selected_skill_id: None,
             selected_skill_anchor: None,
             skill_popup_height: 260.0,
+            modal_vet_key: None,
+            vet_selected_skill_id: None,
+            vet_selected_skill_anchor: None,
+            show_lb_spikes_popup: false,
+            lb_popup_anchor: None,
+            lb_popup_height: 260.0,
+            whatif_style: None,
+            whatif_swaps: HashMap::new(),
+            whatif_cache: None,
+            whatif_picker_slot: None,
+            whatif_picker_search: String::new(),
+            umamoe_filter_blue: 0,
+            umamoe_filter_white: String::new(),
             borrow_search_sc_id: 0,
             borrow_holders: Vec::new(),
             borrow_status: String::new(),
@@ -393,6 +433,23 @@ impl UmaBestApp {
         app.sync_config_fields();
         app.start_plan_recalc();
         app
+    }
+
+    fn open_runner_slot_modal(&mut self, sk: String) {
+        self.modal_slot_key = Some(sk);
+        self.modal_subtab = ModalSubTab::Deck;
+        self.rental_expanded = false;
+        self.selected_skill_id = None;
+        self.selected_skill_anchor = None;
+        self.whatif_style = None;
+        self.whatif_swaps.clear();
+        self.whatif_cache = None;
+        self.whatif_picker_slot = None;
+        self.whatif_picker_search.clear();
+        self.umamoe_filter_blue = 0;
+        self.umamoe_filter_white.clear();
+        self.borrow_holders.clear();
+        self.borrow_status.clear();
     }
 
     fn start_plan_recalc(&mut self) {
@@ -627,6 +684,7 @@ impl UmaBestApp {
                         self.recalc_started_at = None;
                         self.recalc_cancel = None;
                         self.core.plan = plan;
+                        self.whatif_cache = None;
                     }
                 }
             }
@@ -774,6 +832,8 @@ impl eframe::App for UmaBestApp {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
 
+        let mut lb_toggle_clicked = false;
+
         // Top Header + Status + Navigation
         egui::TopBottomPanel::top("topbar")
             .frame(
@@ -796,6 +856,8 @@ impl eframe::App for UmaBestApp {
                 );
                 let mut hdr_lang: Option<String> = None;
                 let mut hdr_theme: Option<ThemeMode> = None;
+                let mut lb_btn_rect: Option<egui::Rect> = None;
+                let spike_cnt = self.core.plan.support_lb_spikes.len();
                 row_split_right(
                     ui,
                     40.0,
@@ -805,6 +867,28 @@ impl eframe::App for UmaBestApp {
                         }
                         if let Some(mode) = render_theme_toggle_btn(ui) {
                             hdr_theme = Some(mode);
+                        }
+                        if spike_cnt > 0 {
+                            let lbl = i18n::tf("lb_spike.btn", &[&spike_cnt.to_string()]);
+                            let (bg, brd, fg) = if self.show_lb_spikes_popup {
+                                (p.accent_green, p.accent_green_hover, p.accent_green_btn_fg)
+                            } else {
+                                (p.btn_sec_bg, p.btn_sec_border, p.accent_green_text)
+                            };
+                            let resp = ui
+                                .add(
+                                    egui::Button::new(RichText::new(lbl).strong().size(11.5).color(fg))
+                                        .fill(bg)
+                                        .stroke(Stroke::new(1.0_f32, brd))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .min_size(Vec2::new(0.0, 28.0)),
+                                )
+                                .on_hover_text(i18n::t("lb_spike.tooltip"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            lb_btn_rect = Some(resp.rect);
+                            if resp.clicked() {
+                                lb_toggle_clicked = true;
+                            }
                         }
                     },
                     |ui| {
@@ -840,6 +924,12 @@ impl eframe::App for UmaBestApp {
                 }
                 if let Some(mode) = hdr_theme {
                     self.switch_theme(ctx, mode);
+                }
+                if let Some(r) = lb_btn_rect {
+                    self.lb_popup_anchor = Some(r);
+                }
+                if lb_toggle_clicked {
+                    self.show_lb_spikes_popup = !self.show_lb_spikes_popup;
                 }
 
                 ui.add_space(6.0);
@@ -1012,7 +1102,7 @@ impl eframe::App for UmaBestApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.active_tab {
                     ActiveTab::Plan => self.render_plan_tab(ui, ctx),
-                    ActiveTab::Current => self.render_current_tab(ui),
+                    ActiveTab::Current => self.render_current_tab(ui, ctx),
                     ActiveTab::Friends => self.render_friends_tab(ui, ctx),
                     ActiveTab::Account => self.render_account_tab(ui),
                     ActiveTab::Dump => {
@@ -1028,6 +1118,18 @@ impl eframe::App for UmaBestApp {
             if !self.show_setup_wizard {
                 self.render_runner_modal(ctx, &slot_key);
             }
+        }
+
+        // Veteran Audit Modal
+        if let Some((cat_idx, slot_idx)) = self.modal_vet_key {
+            if !self.show_setup_wizard && self.modal_slot_key.is_none() {
+                self.render_veteran_modal(ctx, cat_idx, slot_idx);
+            }
+        }
+
+        // Support +1 LB Spike Popover (Top-Right, left of Theme/Language)
+        if self.show_lb_spikes_popup && !self.core.plan.support_lb_spikes.is_empty() {
+            self.render_lb_spikes_popover(ctx, lb_toggle_clicked);
         }
 
         // First-Run Setup Wizard Modal
@@ -1081,7 +1183,7 @@ impl UmaBestApp {
         // Summary strip (uniform 3-column grid + toolbar)
         let gain = self.core.plan.total_expected_tt_score - self.core.plan.current_team_tt_score;
         ui.columns(3, |cols| {
-            stat_card(
+            stat_card_with_tip(
                 &mut cols[0],
                 &i18n::t("plan.kpi.expected_score"),
                 &format!("~{}", fmt_num(self.core.plan.total_expected_tt_score)),
@@ -1096,8 +1198,9 @@ impl UmaBestApp {
                         &format!("{:.1}", self.core.plan.opponent_bonus_pct),
                     ],
                 )),
+                Some(&i18n::t("plan.kpi.tip_expected")),
             );
-            stat_card(
+            stat_card_with_tip(
                 &mut cols[1],
                 &i18n::t("plan.kpi.current_team"),
                 &format!("~{}", fmt_num(self.core.plan.current_team_tt_score)),
@@ -1112,8 +1215,9 @@ impl UmaBestApp {
                         &format!("{:.1}", self.core.plan.current_opponent_bonus_pct),
                     ],
                 )),
+                Some(&i18n::t("plan.kpi.tip_current")),
             );
-            stat_card(
+            stat_card_with_tip(
                 &mut cols[2],
                 &i18n::t("plan.kpi.gain_potential"),
                 &format!("{}{}", if gain >= 0.0 { "+" } else { "" }, fmt_num(gain)),
@@ -1123,6 +1227,7 @@ impl UmaBestApp {
                 } else {
                     i18n::t("plan.kpi.gain_need_dump")
                 }),
+                Some(&i18n::t("plan.kpi.tip_gain")),
             );
         });
         ui.add_space(6.0);
@@ -1133,7 +1238,82 @@ impl UmaBestApp {
             if btn_secondary(ui, &i18n::t("plan.btn.reset_pins")).clicked() {
                 reset_overrides = true;
             }
+            ui.add_space(10.0);
+            if tab_pill_btn(ui, &i18n::t("plan.view.detailed"), !self.plan_compact_mode).clicked() {
+                self.plan_compact_mode = false;
+            }
+            if tab_pill_btn(ui, &i18n::t("plan.view.compact"), self.plan_compact_mode).clicked() {
+                self.plan_compact_mode = true;
+            }
         });
+
+        let top3: Vec<UpgradePriorityItem> = self
+            .core
+            .plan
+            .upgrade_priorities
+            .iter()
+            .filter(|u| u.gain > 0.0)
+            .take(3)
+            .cloned()
+            .collect();
+        if self.core.account.is_loaded && !top3.is_empty() {
+            ui.add_space(6.0);
+            card_box(ui, |ui| {
+                row_split_right(
+                    ui,
+                    22.0,
+                    |ui| {
+                        let tgl = if self.show_top3_upgrades {
+                            i18n::t("plan.top3.hide")
+                        } else {
+                            i18n::t("plan.top3.show")
+                        };
+                        if btn_secondary(ui, &tgl).clicked() {
+                            self.show_top3_upgrades = !self.show_top3_upgrades;
+                        }
+                    },
+                    |ui| {
+                        ui.label(RichText::new(i18n::t("plan.top3.title")).strong().size(13.0).color(p.accent_green_text));
+                    },
+                );
+                if self.show_top3_upgrades {
+                    ui.add_space(4.0);
+                    ui.columns(top3.len().max(1), |cols| {
+                        for (i, u) in top3.iter().enumerate() {
+                            let c_ui = &mut cols[i];
+                            let resp = egui::Frame::new()
+                                .fill(p.subcard_bg)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(10, 6))
+                                .show(c_ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(format!("#{} {}", u.priority_rank, u.category_name)).strong().size(11.5).color(p.text_muted));
+                                        ui.label(RichText::new(&u.planned_name).strong().size(12.0));
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(RichText::new(&u.current_name).size(11.0).color(p.text_muted));
+                                        ui.label(
+                                            RichText::new(format!("+{}", fmt_num(u.gain)))
+                                                .strong()
+                                                .size(11.5)
+                                                .color(p.accent_green_text),
+                                        );
+                                    });
+                                })
+                                .response;
+                            let click = c_ui
+                                .interact(resp.rect, c_ui.make_persistent_id(format!("top3_{}", u.slot_key)), egui::Sense::click())
+                                .on_hover_text(i18n::t("plan.runner.btn_build"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if click.clicked() {
+                                open_slot = Some(u.slot_key.clone());
+                            }
+                        }
+                    });
+                }
+            });
+        }
 
         for w in &self.core.plan.warnings {
             ui.add_space(6.0);
@@ -1212,6 +1392,71 @@ impl UmaBestApp {
                     for (idx, run) in cat.runners.iter().enumerate() {
                         let ui = &mut cols[idx];
                         let border_col = if run.is_ace { p.accent_red } else { p.border };
+                        let readiness = slot_readiness_in(&self.core.plan.current_team, run);
+
+                        if self.plan_compact_mode {
+                            let resp = egui::Frame::new()
+                                .fill(p.subcard_bg)
+                                .stroke(Stroke::new(1.0_f32, border_col))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    let card_w = ui.available_width();
+                                    let text_w = (card_w - 36.0 - 8.0).max(90.0);
+                                    ui.horizontal_top(|ui| {
+                                        if let Some(tex) = self.img_cache.get(ImageKey::Chara(run.chara_id, run.card_id), ctx) {
+                                            ui.add(egui::Image::new((tex.id(), tex.size_vec2())).fit_to_exact_size(Vec2::new(34.0, 40.0)));
+                                        } else {
+                                            placeholder_box(ui, Vec2::new(34.0, 40.0));
+                                        }
+                                        ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                            ui.add(egui::Label::new(RichText::new(&run.name).strong().size(12.5).color(p.text_primary)).truncate());
+                                            ui.horizontal_wrapped(|ui| {
+                                                if run.is_ace {
+                                                    color_pill(ui, "ACE", p.accent_red_pill_bg, p.accent_red_text);
+                                                }
+                                                render_style_pill(ui, run.style_id, &run.style_name);
+                                                render_scenario_badge(ui, run.scenario_id, &run.scenario_short_name);
+                                            });
+                                        });
+                                    });
+                                    ui.add_space(3.0);
+                                    row_split_right(
+                                        ui,
+                                        18.0,
+                                        |ui| {
+                                            ui.label(RichText::new(fmt_num(run.expected_tt_score)).strong().size(12.5).color(p.accent_red_text));
+                                        },
+                                        |ui| {
+                                            if let Some((pct, delta)) = readiness {
+                                                let col = if pct >= 92 { p.accent_green_text } else if pct >= 78 { p.text_secondary } else { p.error_text };
+                                                let sign = if delta >= 0.0 { "+" } else { "" };
+                                                ui.label(
+                                                    RichText::new(i18n::tf(
+                                                        "plan.readiness.pct",
+                                                        &[&pct.to_string(), &format!("{}{}", sign, fmt_num(delta))],
+                                                    ))
+                                                    .strong()
+                                                    .size(11.0)
+                                                    .color(col),
+                                                );
+                                            } else {
+                                                ui.label(RichText::new(i18n::t("plan.readiness.missing")).size(11.0).color(p.error_text));
+                                            }
+                                        },
+                                    );
+                                })
+                                .response;
+                            let click = ui
+                                .interact(resp.rect, ui.make_persistent_id(format!("compact_slot_{}", run.slot_key)), egui::Sense::click())
+                                .on_hover_text(i18n::t("plan.runner.btn_build"))
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if click.clicked() {
+                                open_slot = Some(run.slot_key.clone());
+                            }
+                            continue;
+                        }
+
                         egui::Frame::new()
                             .fill(p.subcard_bg)
                             .stroke(Stroke::new(1.0_f32, border_col))
@@ -1236,13 +1481,30 @@ impl UmaBestApp {
                                                 color_pill(ui, &i18n::t("plan.runner.ace"), p.accent_red_pill_bg, p.accent_red_text);
                                             }
                                             render_scenario_badge(ui, run.scenario_id, &run.scenario_short_name);
-                                            color_pill(ui, &run.style_name, p.pill_blue_bg, p.pill_blue_fg);
+                                            render_style_pill(ui, run.style_id, &run.style_name);
                                             if run.is_pinned {
                                                 color_pill(ui, "PIN", p.accent_green_pill_bg, p.accent_green_text);
                                             }
                                         });
                                     });
                                 });
+                                if self.core.account.is_loaded {
+                                    ui.add_space(3.0);
+                                    if let Some((pct, delta)) = readiness {
+                                        let col = if pct >= 92 { p.accent_green_text } else if pct >= 78 { p.text_secondary } else { p.error_text };
+                                        let sign = if delta >= 0.0 { "+" } else { "" };
+                                        ui.label(
+                                            RichText::new(i18n::tf(
+                                                "plan.readiness.pct",
+                                                &[&pct.to_string(), &format!("{}{}", sign, fmt_num(delta))],
+                                            ))
+                                            .size(11.0)
+                                            .color(col),
+                                        );
+                                    } else {
+                                        ui.label(RichText::new(i18n::t("plan.readiness.missing")).size(11.0).color(p.error_text));
+                                    }
+                                }
                                 ui.add_space(4.0);
                                 row_split_right(
                                     ui,
@@ -1355,6 +1617,7 @@ impl UmaBestApp {
             self.core.config.excluded_chara_ids.clear();
             self.core.config.selected_local_parent1.clear();
             self.core.config.selected_rental_parent2.clear();
+            self.core.config.style_overrides.clear();
             self.core.save_config();
             self.start_plan_recalc();
             self.show_toast(i18n::t("toast.pins_reset"));
@@ -1375,12 +1638,7 @@ impl UmaBestApp {
         }
 
         if let Some(sk) = open_slot {
-            self.modal_slot_key = Some(sk);
-            self.rental_expanded = false;
-            self.selected_skill_id = None;
-            self.selected_skill_anchor = None;
-            self.borrow_holders.clear();
-            self.borrow_status.clear();
+            self.open_runner_slot_modal(sk);
             ctx.request_repaint();
         }
     }
@@ -1408,6 +1666,10 @@ impl UmaBestApp {
         let mut do_search_borrow: Option<i32> = None;
         let mut copy_req: Option<(String, &'static str)> = None;
         let mut clicked_skill: Option<(i32, egui::Rect)> = None;
+
+        let mut save_style_override: Option<i32> = None;
+        let mut whatif_changed = false;
+        let mut reset_whatif = false;
 
         let screen = ctx.screen_rect();
         let modal_w = (screen.width() - 32.0).min(1240.0).max(400.0);
@@ -1462,12 +1724,12 @@ impl UmaBestApp {
                             color_pill(ui, &i18n::t("plan.runner.ace"), p.accent_red_pill_bg, p.accent_red_text);
                         }
                         render_scenario_badge(ui, run.scenario_id, &run.scenario_short_name);
+                        render_style_pill(ui, run.style_id, &run.style_name);
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!(
-                                    "{} · {} · TT {}",
+                                    "{} · TT {}",
                                     run.category_name,
-                                    run.style_name,
                                     fmt_num(run.expected_tt_score)
                                 ))
                                 .size(12.5)
@@ -1512,7 +1774,7 @@ impl UmaBestApp {
                                             }
                                             ui.add_space(6.0);
                                             ui.horizontal_wrapped(|ui| {
-                                                color_pill(ui, &run.style_name, p.pill_blue_bg, p.pill_blue_fg);
+                                                render_style_pill(ui, run.style_id, &run.style_name);
                                                 color_pill(
                                                     ui,
                                                     &format!("★{} · Pot. Lv{}", run.rarity, run.talent_level),
@@ -1667,7 +1929,112 @@ impl UmaBestApp {
 
                         ui.add_space(10.0);
 
-                        // 2. SUPPORT DECK (2 rows x 3 cards with covers + scenario comparison)
+                        // 1B. DIFF: CURRENT VETERAN vs TARGET BUILD
+                        if let Some(cur_vet) = self.find_matching_veteran(&run) {
+                            card_box(ui, |ui| {
+                                let d_tt = (run.expected_tt_score - cur_vet.estimated_tt_score).round();
+                                let d_rank = run.projected_rank_score - cur_vet.rank_score;
+                                row_split_right(
+                                    ui,
+                                    22.0,
+                                    |ui| {
+                                        let col = if d_tt >= 0.0 { p.accent_green_text } else { p.error_text };
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}{} TT",
+                                                if d_tt >= 0.0 { "+" } else { "" },
+                                                fmt_num(d_tt)
+                                            ))
+                                            .strong()
+                                            .size(13.0)
+                                            .color(col),
+                                        );
+                                    },
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(i18n::tf(
+                                                "modal.diff.title",
+                                                &[&cur_vet.name, &cur_vet.rank_score.to_string(), &format!("{}{}", if d_rank >= 0 { "+" } else { "" }, d_rank)],
+                                            ))
+                                            .strong()
+                                            .size(13.0),
+                                        );
+                                    },
+                                );
+                                ui.add_space(4.0);
+                                ui.columns(6, |cols| {
+                                    for (idx, (sk, v_val)) in [
+                                        ("Speed", cur_vet.speed),
+                                        ("Stamina", cur_vet.stamina),
+                                        ("Power", cur_vet.power),
+                                        ("Guts", cur_vet.guts),
+                                        ("Wit", cur_vet.wiz),
+                                    ]
+                                    .iter()
+                                    .enumerate()
+                                    {
+                                        let p_val = run.projected_stats.get(*sk).copied().unwrap_or(0);
+                                        let dv = p_val - *v_val;
+                                        let dcol = if dv >= 0 { p.accent_green_text } else { p.error_text };
+                                        cols[idx].vertical(|ui| {
+                                            ui.label(RichText::new(*sk).size(10.5).color(p.text_muted));
+                                            ui.label(
+                                                RichText::new(format!("{} -> {} ({}{})", v_val, p_val, if dv >= 0 { "+" } else { "" }, dv))
+                                                    .strong()
+                                                    .size(11.0)
+                                                    .color(dcol),
+                                            );
+                                        });
+                                    }
+                                    let d_procs = ((run.score_breakdown.expected_skill_procs - cur_vet.score_breakdown.expected_skill_procs) * 10.0).round() / 10.0;
+                                    cols[5].vertical(|ui| {
+                                        ui.label(RichText::new(i18n::t("modal.diff.procs")).size(10.5).color(p.text_muted));
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{:.1} -> {:.1} ({}{:.1})",
+                                                cur_vet.score_breakdown.expected_skill_procs,
+                                                run.score_breakdown.expected_skill_procs,
+                                                if d_procs >= 0.0 { "+" } else { "" },
+                                                d_procs
+                                            ))
+                                            .strong()
+                                            .size(11.0)
+                                            .color(if d_procs >= 0.0 { p.accent_green_text } else { p.error_text }),
+                                        );
+                                    });
+                                });
+                            });
+                            ui.add_space(10.0);
+                        }
+
+                        ui.add_space(10.0);
+
+                        // Modal Sub-Tab Switcher
+                        ui.horizontal_wrapped(|ui| {
+                            if tab_pill_btn(ui, &i18n::t("modal.tab.deck"), self.modal_subtab == ModalSubTab::Deck).clicked() {
+                                self.modal_subtab = ModalSubTab::Deck;
+                                self.selected_skill_id = None;
+                                self.selected_skill_anchor = None;
+                            }
+                            if tab_pill_btn(
+                                ui,
+                                &i18n::tf("modal.tab.skills", &[&run.recommended_skills.len().to_string()]),
+                                self.modal_subtab == ModalSubTab::Skills,
+                            )
+                            .clicked()
+                            {
+                                self.modal_subtab = ModalSubTab::Skills;
+                            }
+                            if tab_pill_btn(ui, &i18n::t("modal.tab.legacy"), self.modal_subtab == ModalSubTab::Legacy).clicked() {
+                                self.modal_subtab = ModalSubTab::Legacy;
+                                self.selected_skill_id = None;
+                                self.selected_skill_anchor = None;
+                            }
+                        });
+                        ui.add_space(8.0);
+
+                        // 2. SUPPORT DECK (2 rows x 3 cards with covers + What-If sandbox + scenario comparison)
+                        if self.modal_subtab == ModalSubTab::Deck {
                         card_box(ui, |ui| {
                             row_split_right(
                                 ui,
@@ -1709,15 +2076,105 @@ impl UmaBestApp {
                             }
                             ui.add_space(6.0);
 
-                            for chunk in run.deck.cards.chunks(3) {
+                            // Interactive What-If Sandbox Toolbar (Style + Card Swaps)
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(i18n::t("modal.whatif.title")).strong().size(12.0).color(p.accent_green_text));
+                                let active_st = self.whatif_style.unwrap_or(run.style_id);
+                                for (sid, sname) in [(1, "Front"), (2, "Pace"), (3, "Late"), (4, "End")] {
+                                    let sel = active_st == sid;
+                                    if tab_pill_btn(ui, sname, sel).clicked() {
+                                        self.whatif_style = if sid == run.style_id { None } else { Some(sid) };
+                                        whatif_changed = true;
+                                    }
+                                }
+                                let cfg_ov = self.core.config.style_overrides.get(slot_key).copied();
+                                if let Some(ws) = self.whatif_style {
+                                    if cfg_ov != Some(ws) && btn_primary(ui, &i18n::t("modal.whatif.save_style")).clicked() {
+                                        save_style_override = Some(ws);
+                                    }
+                                } else if cfg_ov.is_some() && btn_secondary(ui, &i18n::t("modal.whatif.clear_style")).clicked() {
+                                    save_style_override = Some(0);
+                                }
+                                if self.whatif_style.is_some() || !self.whatif_swaps.is_empty() {
+                                    if btn_secondary(ui, &i18n::t("modal.whatif.reset")).clicked() {
+                                        reset_whatif = true;
+                                    }
+                                }
+                            });
+
+                            if let Some(wi) = &self.whatif_cache {
+                                ui.add_space(4.0);
+                                egui::Frame::new()
+                                    .fill(p.accent_green_soft_bg)
+                                    .stroke(Stroke::new(1.0_f32, p.accent_green_soft_border))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new(i18n::t("modal.whatif.preview")).strong().size(12.0).color(p.accent_green_text));
+                                            let dcol = if wi.delta_tt >= 0.0 { p.accent_green_text } else { p.error_text };
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} · TT {} ({}{}) · Rank {} ({}{}) · SP {} · Wit {}%",
+                                                    wi.style_name,
+                                                    fmt_num(wi.tt_score),
+                                                    if wi.delta_tt >= 0.0 { "+" } else { "" },
+                                                    fmt_num(wi.delta_tt),
+                                                    wi.rank_score,
+                                                    if wi.delta_rank >= 0 { "+" } else { "" },
+                                                    wi.delta_rank,
+                                                    wi.sp_budget,
+                                                    wi.wit_proc_pct
+                                                ))
+                                                .strong()
+                                                .size(12.0)
+                                                .color(dcol),
+                                            );
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            for k in ["Speed", "Stamina", "Power", "Guts", "Wit"] {
+                                                let v = wi.stats.get(k).copied().unwrap_or(0);
+                                                let dv = wi.delta_stats.get(k).copied().unwrap_or(0);
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "{} {} ({}{})",
+                                                        &k[..3],
+                                                        v,
+                                                        if dv >= 0 { "+" } else { "" },
+                                                        dv
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(if dv >= 0 { p.accent_green_text } else { p.error_text }),
+                                                );
+                                            }
+                                        });
+                                    });
+                            }
+                            ui.add_space(6.0);
+
+                            let active_deck_cards: Vec<(usize, DeckCardEntry)> = self
+                                .whatif_cache
+                                .as_ref()
+                                .map(|w| w.deck_cards.iter().cloned().enumerate().collect())
+                                .unwrap_or_else(|| run.deck.cards.iter().cloned().enumerate().collect());
+
+                            for chunk in active_deck_cards.chunks(3) {
                                 ui.columns(3, |cols| {
-                                    for (idx, dc) in chunk.iter().enumerate() {
-                                        let ui = &mut cols[idx];
+                                    for (col_idx, (deck_idx, dc)) in chunk.iter().enumerate() {
+                                        let deck_idx = *deck_idx;
+                                        let ui = &mut cols[col_idx];
+                                        let is_swapped = self.whatif_swaps.contains_key(&deck_idx);
                                         let bg = if dc.is_borrow { p.borrow_card_bg } else { p.subcard_bg };
-                                        let brd = if dc.is_borrow { p.accent_red } else { p.border };
+                                        let brd = if is_swapped {
+                                            p.accent_green
+                                        } else if dc.is_borrow {
+                                            p.accent_red
+                                        } else {
+                                            p.border
+                                        };
                                         egui::Frame::new()
                                             .fill(bg)
-                                            .stroke(Stroke::new(1.0_f32, brd))
+                                            .stroke(Stroke::new(if is_swapped { 1.5_f32 } else { 1.0_f32 }, brd))
                                             .corner_radius(CornerRadius::same(10))
                                             .inner_margin(Margin::same(10))
                                             .show(ui, |ui| {
@@ -1742,6 +2199,17 @@ impl UmaBestApp {
                                                                     color_pill(ui, "BORROW", p.accent_red_pill_bg, p.accent_red_text);
                                                                 } else {
                                                                     color_pill(ui, &i18n::t("modal.deck.own_badge"), p.pill_neutral_bg, p.pill_neutral_fg);
+                                                                }
+                                                                if is_swapped {
+                                                                    color_pill(ui, "What-If", p.accent_green_pill_bg, p.accent_green_text);
+                                                                }
+                                                                if btn_secondary(ui, "⇄").on_hover_text(i18n::t("modal.whatif.swap_tip")).clicked() {
+                                                                    if self.whatif_picker_slot == Some(deck_idx) {
+                                                                        self.whatif_picker_slot = None;
+                                                                    } else {
+                                                                        self.whatif_picker_slot = Some(deck_idx);
+                                                                        self.whatif_picker_search.clear();
+                                                                    }
                                                                 }
                                                             });
                                                             let pips: String = (0..4).map(|k| if k < dc.limit_break { '♦' } else { '◇' }).collect();
@@ -1847,6 +2315,101 @@ impl UmaBestApp {
                                 ui.add_space(6.0);
                             }
 
+                            if let Some(pick_slot) = self.whatif_picker_slot {
+                                let is_borrow_slot = run.deck.cards.get(pick_slot).is_some_and(|c| c.is_borrow);
+                                egui::Frame::new()
+                                    .fill(p.inset_bg)
+                                    .stroke(Stroke::new(1.0_f32, p.accent_green))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        row_split_right(
+                                            ui,
+                                            24.0,
+                                            |ui| {
+                                                if btn_secondary(ui, "✕").clicked() {
+                                                    self.whatif_picker_slot = None;
+                                                }
+                                            },
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(i18n::tf(
+                                                        "modal.whatif.pick_title",
+                                                        &[&(pick_slot + 1).to_string(), if is_borrow_slot { "BORROW" } else { "Own" }],
+                                                    ))
+                                                    .strong()
+                                                    .size(12.5),
+                                                );
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut self.whatif_picker_search)
+                                                        .desired_width(220.0)
+                                                        .hint_text(i18n::t("modal.whatif.search_hint")),
+                                                );
+                                            },
+                                        );
+                                        ui.add_space(6.0);
+                                        let q = self.whatif_picker_search.trim().to_lowercase();
+                                        let used_ids: HashSet<i32> = active_deck_cards
+                                            .iter()
+                                            .filter(|(i, _)| *i != pick_slot)
+                                            .map(|(_, c)| c.support_card_id)
+                                            .collect();
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("whatif_picker_scroll")
+                                            .max_height(180.0)
+                                            .show(ui, |ui| {
+                                                if is_borrow_slot {
+                                                    let mut cands: Vec<&MasterSupportCard> = self
+                                                        .core
+                                                        .master
+                                                        .support_cards
+                                                        .values()
+                                                        .filter(|m| {
+                                                            m.rarity == 3
+                                                                && !used_ids.contains(&m.support_card_id)
+                                                                && (q.is_empty()
+                                                                    || m.full_name.to_lowercase().contains(&q)
+                                                                    || m.type_name().to_lowercase().contains(&q))
+                                                        })
+                                                        .collect();
+                                                    cands.sort_by(|a, b| a.full_name.cmp(&b.full_name));
+                                                    for msc in cands.into_iter().take(40) {
+                                                        let lbl = format!("[{}] {} (MLB Lv50)", msc.type_name(), msc.full_name);
+                                                        if ui.selectable_label(false, lbl).clicked() {
+                                                            self.whatif_swaps.insert(pick_slot, (msc.support_card_id, true));
+                                                            self.whatif_picker_slot = None;
+                                                            whatif_changed = true;
+                                                        }
+                                                    }
+                                                } else {
+                                                    for osc in self.core.account.owned_supports.iter() {
+                                                        if used_ids.contains(&osc.support_card_id) {
+                                                            continue;
+                                                        }
+                                                        let oname = osc.master.full_name.as_str();
+                                                        let otype = osc.master.type_name();
+                                                        if !q.is_empty()
+                                                            && !oname.to_lowercase().contains(&q)
+                                                            && !otype.to_lowercase().contains(&q)
+                                                        {
+                                                            continue;
+                                                        }
+                                                        let lbl = format!(
+                                                            "[{}] {} · LB{} Lv{} ({:.0})",
+                                                            otype, oname, osc.limit_break, osc.level, osc.general_score
+                                                        );
+                                                        if ui.selectable_label(false, lbl).clicked() {
+                                                            self.whatif_swaps.insert(pick_slot, (osc.support_card_id, false));
+                                                            self.whatif_picker_slot = None;
+                                                            whatif_changed = true;
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                    });
+                                ui.add_space(6.0);
+                            }
+
                             if !run.scenario_comparisons.is_empty() {
                                 ui.add_space(8.0);
                                 ui.label(RichText::new(i18n::t("modal.scen.title")).strong().size(13.0));
@@ -1856,8 +2419,7 @@ impl UmaBestApp {
                                     .show(ui, |ui| {
                                     egui::Grid::new("scen_cmp_grid")
                                         .striped(true)
-                                        .max_col_width(220.0)
-                                        .spacing([14.0, 4.0])
+                                        .spacing([16.0, 5.0])
                                         .show(ui, |ui| {
                                             let vs_hdr = format!("vs {}", self.core.plan.latest_scenario_name);
                                             for hdr in [
@@ -1869,7 +2431,7 @@ impl UmaBestApp {
                                                 i18n::t("modal.scen.col.score"),
                                                 vs_hdr,
                                             ] {
-                                                ui.label(RichText::new(hdr).strong().size(12.0).color(p.text_muted));
+                                                ui.add(egui::Label::new(RichText::new(hdr).strong().size(12.0).color(p.text_muted)).extend());
                                             }
                                             ui.end_row();
                                             for sc in &run.scenario_comparisons {
@@ -1879,23 +2441,26 @@ impl UmaBestApp {
                                                         color_pill(ui, &i18n::t("modal.scen.selected"), p.accent_green_pill_bg, p.accent_green_text);
                                                     }
                                                 });
-                                                ui.label(RichText::new(&sc.deck_pattern).size(12.0));
-                                                ui.label(RichText::new(&sc.borrow_name).size(12.0));
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{}/{}/{}/{}/{}",
-                                                        sc.projected_speed, sc.projected_stamina, sc.projected_power, sc.projected_guts, sc.projected_wit
-                                                    ))
-                                                    .size(12.0),
+                                                ui.add(egui::Label::new(RichText::new(&sc.deck_pattern).size(12.0)).extend());
+                                                ui.add(egui::Label::new(RichText::new(&sc.borrow_name).size(12.0)).extend());
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!(
+                                                            "{}/{}/{}/{}/{}",
+                                                            sc.projected_speed, sc.projected_stamina, sc.projected_power, sc.projected_guts, sc.projected_wit
+                                                        ))
+                                                        .size(12.0),
+                                                    )
+                                                    .extend(),
                                                 );
-                                                ui.label(RichText::new(format!("~{}", sc.skill_budget_count)).size(12.0));
-                                                ui.label(RichText::new(fmt_num(sc.expected_tt_score)).strong().size(12.0));
+                                                ui.add(egui::Label::new(RichText::new(format!("~{}", sc.skill_budget_count)).size(12.0)).extend());
+                                                ui.add(egui::Label::new(RichText::new(fmt_num(sc.expected_tt_score)).strong().size(12.0)).extend());
                                                 if sc.is_latest {
-                                                    ui.label(RichText::new(i18n::t("modal.scen.baseline")).size(12.0).color(p.text_muted));
+                                                    ui.add(egui::Label::new(RichText::new(i18n::t("modal.scen.baseline")).size(12.0).color(p.text_muted)).extend());
                                                 } else {
                                                     let d = sc.diff_vs_latest.round() as i32;
                                                     let col = if d > 0 { p.accent_green_text } else { p.error_text };
-                                                    ui.label(RichText::new(format!("{}{}", if d >= 0 { "+" } else { "" }, d)).size(12.0).color(col));
+                                                    ui.add(egui::Label::new(RichText::new(format!("{}{}", if d >= 0 { "+" } else { "" }, d)).size(12.0).color(col)).extend());
                                                 }
                                                 ui.end_row();
                                             }
@@ -1903,11 +2468,10 @@ impl UmaBestApp {
                                 });
                             }
                         });
-
-                        ui.add_space(10.0);
+                        }
 
                         // 3. RECOMMENDED SKILLS IN GAME COLORS
-                        if !run.recommended_skills.is_empty() {
+                        if self.modal_subtab == ModalSubTab::Skills && !run.recommended_skills.is_empty() {
                             card_box(ui, |ui| {
                                 ui.label(RichText::new(i18n::t("modal.skills.title")).strong().size(15.5));
                                 ui.label(
@@ -1938,9 +2502,8 @@ impl UmaBestApp {
                             });
                         }
 
-                        ui.add_space(10.0);
-
                         // 4. PARENTS (Local P1 + Collapsible Rental P2, natural 50/50 split)
+                        if self.modal_subtab == ModalSubTab::Legacy {
                         ui.columns(2, |cols| {
                             // Local Parent 1
                             card_box(&mut cols[0], |ui| {
@@ -2027,6 +2590,29 @@ impl UmaBestApp {
                                     )
                                     .wrap(),
                                 );
+                                ui.add_space(4.0);
+                                // Flexible uma.moe search filter (blue spark + white spark keyword)
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(i18n::t("modal.legacy.filter_blue")).size(11.5).color(p.text_muted));
+                                    for (bg, lbl) in [(0, "Auto"), (1, "Spd"), (2, "Sta"), (3, "Pow"), (4, "Gut"), (5, "Wit")] {
+                                        if tab_pill_btn(ui, lbl, self.umamoe_filter_blue == bg).clicked() {
+                                            self.umamoe_filter_blue = bg;
+                                        }
+                                    }
+                                });
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(i18n::t("modal.legacy.filter_white")).size(11.5).color(p.text_muted));
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.umamoe_filter_white)
+                                            .desired_width(140.0)
+                                            .hint_text("Groundwork / URA..."),
+                                    );
+                                    for preset in ["Groundwork", "URA Finale", "Focus"] {
+                                        if ui.small_button(preset).clicked() {
+                                            self.umamoe_filter_white = preset.to_string();
+                                        }
+                                    }
+                                });
                                 ui.add_space(4.0);
                                 egui::Frame::new()
                                     .fill(p.inset_bg)
@@ -2154,6 +2740,7 @@ impl UmaBestApp {
                                 }
                             });
                         });
+                        }
                     });
             });
 
@@ -2427,6 +3014,40 @@ impl UmaBestApp {
         if let Some((txt, lbl)) = copy_req {
             self.copy_with_toast(ctx, &txt, lbl);
         }
+        if reset_whatif {
+            self.whatif_style = None;
+            self.whatif_swaps.clear();
+            self.whatif_cache = None;
+            self.whatif_picker_slot = None;
+        } else if whatif_changed {
+            if self.whatif_style.is_none() && self.whatif_swaps.is_empty() {
+                self.whatif_cache = None;
+            } else {
+                let team_mult = compute_total_team_multiplier(
+                    self.core.plan.support_bonus_pct,
+                    self.core.plan.opponent_bonus_pct,
+                    self.core.plan.win_streak_bonus_pct,
+                );
+                let wi = simulate_what_if_build(
+                    &self.core.master,
+                    &self.core.account,
+                    &run,
+                    self.whatif_style,
+                    &self.whatif_swaps,
+                    team_mult,
+                );
+                self.whatif_cache = Some(wi);
+            }
+        }
+        if let Some(st_val) = save_style_override {
+            if st_val == 0 {
+                self.core.config.style_overrides.remove(slot_key);
+            } else {
+                self.core.config.style_overrides.insert(slot_key.to_string(), st_val);
+            }
+            self.core.save_config();
+            self.start_plan_recalc();
+        }
         if let Some(p1_id) = p1_change {
             self.core.config.selected_local_parent1.insert(slot_key.to_string(), p1_id);
             self.core.save_config();
@@ -2446,8 +3067,23 @@ impl UmaBestApp {
             let tx = self.bg_tx.clone();
             let run_clone = run.clone();
             let sk_clone = slot_key.to_string();
+            let filter_opt = if self.umamoe_filter_blue > 0 || !self.umamoe_filter_white.trim().is_empty() {
+                Some(UmaMoeSearchFilter {
+                    blue_group: self.umamoe_filter_blue,
+                    min_blue_stars: 6,
+                    white_keyword: self.umamoe_filter_white.trim().to_string(),
+                })
+            } else {
+                None
+            };
             thread::spawn(move || {
-                let (cands, msg) = umamoe.search_rental_parents_for_runner(&master, &run_clone, &api_key, &friend_ids);
+                let (cands, msg) = umamoe.search_rental_parents_with_filter(
+                    &master,
+                    &run_clone,
+                    &api_key,
+                    &friend_ids,
+                    filter_opt.as_ref(),
+                );
                 let _ = tx.send(BgMsg::SlotSearched { slot_key: sk_clone, cands, msg });
             });
         }
@@ -2465,7 +3101,463 @@ impl UmaBestApp {
         }
     }
 
-    fn render_current_tab(&self, ui: &mut egui::Ui) {
+    fn find_matching_veteran(&self, run: &RunnerPlan) -> Option<CurrentRunnerEntry> {
+        find_matching_veteran_in(&self.core.plan.current_team, run)
+    }
+
+}
+
+fn slot_readiness_in(ct: &CurrentTeamPlan, run: &RunnerPlan) -> Option<(i32, f64)> {
+    let cur = find_matching_veteran_in(ct, run)?;
+    let pct = ((cur.estimated_tt_score / run.expected_tt_score.max(1.0)) * 100.0).round() as i32;
+    let delta = (cur.estimated_tt_score - run.expected_tt_score).round();
+    Some((pct.clamp(0, 150), delta))
+}
+
+fn find_matching_veteran_in(ct: &CurrentTeamPlan, run: &RunnerPlan) -> Option<CurrentRunnerEntry> {
+    let mut by_slot: Option<CurrentRunnerEntry> = None;
+    for (c_idx, cp) in ct.categories.iter().enumerate() {
+        for r in &cp.runners {
+            if r.chara_id == run.chara_id && c_idx == run.category_index {
+                return Some(r.clone());
+            }
+            if r.chara_id == run.chara_id && by_slot.is_none() {
+                by_slot = Some(r.clone());
+            } else if r.slot_key == run.slot_key && by_slot.is_none() {
+                by_slot = Some(r.clone());
+            }
+        }
+    }
+    by_slot
+}
+
+impl UmaBestApp {
+
+    fn render_lb_spikes_popover(&mut self, ctx: &egui::Context, just_clicked_btn: bool) {
+        let p = theme::palette();
+        let screen = ctx.screen_rect();
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.show_lb_spikes_popup = false;
+            return;
+        }
+        let anchor = self.lb_popup_anchor.unwrap_or_else(|| {
+            egui::Rect::from_min_size(egui::pos2(screen.right() - 420.0, screen.top() + 48.0), Vec2::new(120.0, 28.0))
+        });
+        let pop_w = (screen.width() - 28.0).min(470.0).max(300.0);
+        let pos_x = (anchor.right() - pop_w).clamp(screen.left() + 12.0, (screen.right() - pop_w - 12.0).max(screen.left() + 12.0));
+        let pos_y = anchor.bottom() + 6.0;
+        let mut close_req = false;
+
+        let area_resp = egui::Area::new(egui::Id::new("lb_spikes_popover"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(egui::pos2(pos_x, pos_y))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.popover_bg)
+                    .stroke(Stroke::new(1.5_f32, p.accent_green))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(12))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 6],
+                        blur: 16,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+                    })
+                    .show(ui, |ui| {
+                        let inner_w = (pop_w - 24.0).max(260.0);
+                        ui.set_width(inner_w);
+                        ui.set_max_width(inner_w);
+                        row_split_right(
+                            ui,
+                            24.0,
+                            |ui| {
+                                if btn_secondary(ui, "✕").clicked() {
+                                    close_req = true;
+                                }
+                            },
+                            |ui| {
+                                ui.label(RichText::new(i18n::t("lb_spike.title")).strong().size(13.5).color(p.accent_green_text));
+                            },
+                        );
+                        ui.add(egui::Label::new(RichText::new(i18n::t("lb_spike.subtitle")).size(11.0).color(p.text_muted)).wrap());
+                        ui.add_space(6.0);
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("lb_spike_scroll")
+                            .max_height(380.0)
+                            .show(ui, |ui| {
+                                for sp in &self.core.plan.support_lb_spikes {
+                                    egui::Frame::new()
+                                        .fill(p.subcard_bg)
+                                        .stroke(Stroke::new(1.0_f32, p.border))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .inner_margin(Margin::same(8))
+                                        .show(ui, |ui| {
+                                            ui.set_width((inner_w - 18.0).max(200.0));
+                                            ui.horizontal_top(|ui| {
+                                                if let Some(tex) = self.img_cache.get(ImageKey::Support(sp.support_card_id), ctx) {
+                                                    ui.add(egui::Image::new((tex.id(), tex.size_vec2())).fit_to_exact_size(Vec2::new(34.0, 44.0)));
+                                                } else {
+                                                    placeholder_box(ui, Vec2::new(34.0, 44.0));
+                                                }
+                                                ui.vertical(|ui| {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.label(RichText::new(&sp.name).strong().size(12.0));
+                                                        color_pill(
+                                                            ui,
+                                                            &format!("+{}%", sp.jump_pct),
+                                                            p.accent_green_pill_bg,
+                                                            p.accent_green_text,
+                                                        );
+                                                    });
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} {} · LB{} -> LB{} (Lv{} -> Lv{})",
+                                                            sp.rarity_label, sp.type_name, sp.cur_lb, sp.next_lb, sp.cur_level, sp.next_level
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(p.text_secondary),
+                                                    );
+                                                    if !sp.highlights.is_empty() {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(sp.highlights.join(" · "))
+                                                                    .strong()
+                                                                    .size(11.0)
+                                                                    .color(p.accent_green_text),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                        });
+                                    ui.add_space(5.0);
+                                }
+                            });
+                    });
+            });
+
+        let pop_rect = area_resp.response.rect;
+        self.lb_popup_height = pop_rect.height();
+        let pointer_inside = ctx.input(|i| {
+            i.pointer
+                .interact_pos()
+                .or_else(|| i.pointer.hover_pos())
+                .is_some_and(|pos| pop_rect.contains(pos))
+        });
+        let primary_clicked = ctx.input(|i| i.pointer.primary_clicked());
+        if close_req || (!just_clicked_btn && primary_clicked && !pointer_inside) {
+            self.show_lb_spikes_popup = false;
+        }
+    }
+
+    fn render_veteran_modal(&mut self, ctx: &egui::Context, cat_idx: usize, slot_idx: usize) {
+        let p = theme::palette();
+        let Some(run) = self
+            .core
+            .plan
+            .current_team
+            .categories
+            .get(cat_idx)
+            .and_then(|c| c.runners.get(slot_idx))
+            .cloned()
+        else {
+            self.modal_vet_key = None;
+            return;
+        };
+
+        let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut close_modal = false;
+        if esc_pressed {
+            if self.vet_selected_skill_id.is_some() {
+                self.vet_selected_skill_id = None;
+                self.vet_selected_skill_anchor = None;
+            } else {
+                close_modal = true;
+            }
+        }
+        let mut clicked_skill: Option<(i32, egui::Rect)> = None;
+
+        let screen = ctx.screen_rect();
+        let modal_w = (screen.width() - 32.0).min(1100.0).max(380.0);
+        let modal_h = (screen.height() - 32.0).min(800.0).max(300.0);
+
+        egui::Area::new(egui::Id::new("vet_modal_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(screen.size());
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, p.backdrop);
+                if resp.clicked() {
+                    close_modal = true;
+                }
+            });
+
+        egui::Window::new("veteran_audit_modal")
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .fixed_size(Vec2::new(modal_w, modal_h))
+            .max_size(Vec2::new(modal_w, modal_h))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.modal_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border_strong))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(14)),
+            )
+            .show(ctx, |ui| {
+                let inner_w = (modal_w - 28.0).max(340.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+
+                row_split_right(
+                    ui,
+                    30.0,
+                    |ui| {
+                        if btn_secondary(ui, &i18n::t("modal.close")).clicked() {
+                            close_modal = true;
+                        }
+                    },
+                    |ui| {
+                        ui.label(RichText::new(&run.name).strong().size(18.0));
+                        if run.is_ace {
+                            color_pill(ui, &i18n::t("plan.runner.ace"), p.accent_red_pill_bg, p.accent_red_text);
+                        }
+                        render_style_pill(ui, run.style_id, &run.style_name);
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · Rank {} · TT {}",
+                                run.category_name,
+                                run.rank_score,
+                                fmt_num(run.estimated_tt_score)
+                            ))
+                            .size(12.5)
+                            .color(p.text_muted),
+                        );
+                    },
+                );
+                ui.separator();
+
+                let content_w = (inner_w - 2.0).max(320.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("vet_modal_scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .max_width(inner_w)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(content_w);
+                        ui.set_max_width(content_w);
+
+                        card_box(ui, |ui| {
+                            ui.horizontal_top(|ui| {
+                                if let Some(tex) = self.img_cache.get(ImageKey::Chara(run.chara_id, run.card_id), ctx) {
+                                    ui.add(egui::Image::new((tex.id(), tex.size_vec2())).fit_to_exact_size(Vec2::new(82.0, 98.0)));
+                                }
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Spd {} · Sta {} · Pow {} · Gut {} · Wit {}   |   Apt: {}/{}/{}",
+                                            run.speed, run.stamina, run.power, run.guts, run.wiz, run.surface_apt, run.distance_apt, run.style_apt
+                                        ))
+                                        .strong()
+                                        .size(13.0),
+                                    );
+                                    ui.add_space(4.0);
+                                    let bd = &run.score_breakdown;
+                                    ui.columns(5, |cols| {
+                                        bd_cell(&mut cols[0], &i18n::t("modal.bd.finish"), &fmt_num(bd.placement_pts), false);
+                                        bd_cell(&mut cols[1], &i18n::tf("modal.bd.skills", &[&bd.expected_skill_procs.to_string()]), &fmt_num(bd.skill_activation_pts), false);
+                                        bd_cell(&mut cols[2], &i18n::t("modal.bd.positioning"), &fmt_num(bd.good_positioning_pts), false);
+                                        bd_cell(&mut cols[3], &i18n::t("modal.bd.start_time"), &fmt_num(bd.start_and_time_pts), false);
+                                        bd_cell(&mut cols[4], &i18n::t("vet.modal.wit_rate"), &format!("{}%", bd.projected_wit_proc_pct), true);
+                                    });
+                                    if !run.warnings.is_empty() {
+                                        ui.add_space(4.0);
+                                        ui.label(RichText::new(&run.warnings).size(12.0).color(p.error_text));
+                                    }
+                                });
+                            });
+                        });
+
+                        ui.add_space(10.0);
+                        card_box(ui, |ui| {
+                            row_split_right(
+                                ui,
+                                22.0,
+                                |ui| {
+                                    if run.dead_skill_count > 0 {
+                                        color_pill(
+                                            ui,
+                                            &i18n::tf("vet.modal.dead_count", &[&run.dead_skill_count.to_string()]),
+                                            p.danger_bg,
+                                            p.error_text,
+                                        );
+                                    } else {
+                                        color_pill(ui, &i18n::t("vet.modal.all_clean"), p.accent_green_pill_bg, p.accent_green_text);
+                                    }
+                                },
+                                |ui| {
+                                    ui.label(
+                                        RichText::new(i18n::tf("vet.modal.skills_title", &[&run.skill_details.len().to_string()]))
+                                            .strong()
+                                            .size(15.0),
+                                    );
+                                },
+                            );
+                            ui.add_space(6.0);
+                            let cols_n = ((content_w / 250.0).floor() as usize).clamp(1, 4);
+                            for chunk in run.skill_details.chunks(cols_n) {
+                                ui.columns(cols_n, |cols| {
+                                    for (i, sk) in chunk.iter().enumerate() {
+                                        let col_ui = &mut cols[i];
+                                        let sel = self.vet_selected_skill_id == Some(sk.skill_id);
+                                        let (bg, brd, fg) = match sk.color_tier.as_str() {
+                                            "rainbow" => (Color32::from_rgb(212, 240, 232), Color32::from_rgb(168, 85, 247), Color32::from_rgb(15, 23, 42)),
+                                            "pink" => (Color32::from_rgb(251, 207, 232), Color32::from_rgb(219, 39, 119), Color32::from_rgb(80, 7, 36)),
+                                            "gold" => (Color32::from_rgb(253, 224, 71), Color32::from_rgb(217, 119, 6), Color32::from_rgb(69, 26, 3)),
+                                            _ => (Color32::from_rgb(226, 232, 240), Color32::from_rgb(148, 163, 184), Color32::from_rgb(15, 23, 42)),
+                                        };
+                                        let final_brd = if sel {
+                                            p.accent_green
+                                        } else if sk.is_dead {
+                                            p.error_text
+                                        } else {
+                                            brd
+                                        };
+                                        let resp = egui::Frame::new()
+                                            .fill(if sk.is_dead { Color32::from_rgb(254, 226, 226) } else { bg })
+                                            .stroke(Stroke::new(if sk.is_dead || sel { 2.0_f32 } else { 1.0_f32 }, final_brd))
+                                            .corner_radius(CornerRadius::same(7))
+                                            .inner_margin(Margin::symmetric(8, 6))
+                                            .show(col_ui, |ui| {
+                                                let aw = (ui.available_width() - 4.0).max(80.0);
+                                                ui.set_width(aw);
+                                                ui.set_max_width(aw);
+                                                ui.horizontal(|ui| {
+                                                    if let Some(tex) = self.img_cache.get(ImageKey::Skill(sk.icon_id), ctx) {
+                                                        ui.add(egui::Image::new((tex.id(), tex.size_vec2())).fit_to_exact_size(Vec2::new(20.0, 20.0)));
+                                                    }
+                                                    ui.add(egui::Label::new(RichText::new(&sk.name).strong().size(12.0).color(fg)).truncate());
+                                                });
+                                                let sub = if sk.is_dead {
+                                                    format!("{} · {}%", sk.status_note, sk.reliability_pct)
+                                                } else {
+                                                    format!("~{} TT · {}% · {}", sk.expected_tt_pts, sk.reliability_pct, sk.skill_type_label)
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(sub)
+                                                            .size(10.5)
+                                                            .color(if sk.is_dead { Color32::from_rgb(153, 27, 27) } else { fg }),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            })
+                                            .response;
+                                        let click = col_ui
+                                            .interact(resp.rect, col_ui.next_auto_id(), egui::Sense::click())
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if click.clicked() {
+                                            clicked_skill = Some((sk.skill_id, resp.rect));
+                                        }
+                                    }
+                                });
+                                ui.add_space(5.0);
+                            }
+                        });
+                    });
+            });
+
+        if close_modal {
+            self.modal_vet_key = None;
+            self.vet_selected_skill_id = None;
+            self.vet_selected_skill_anchor = None;
+            return;
+        }
+        let just_clicked = clicked_skill.is_some();
+        if let Some((sid, rect)) = clicked_skill {
+            let same = self.vet_selected_skill_id == Some(sid)
+                && self.vet_selected_skill_anchor.is_some_and(|a| (a.center() - rect.center()).length() < 4.0);
+            if same {
+                self.vet_selected_skill_id = None;
+                self.vet_selected_skill_anchor = None;
+            } else {
+                self.vet_selected_skill_id = Some(sid);
+                self.vet_selected_skill_anchor = Some(rect);
+            }
+        }
+        if let (Some(sid), Some(anchor)) = (self.vet_selected_skill_id, self.vet_selected_skill_anchor) {
+            if let Some(sk) = run.skill_details.iter().find(|s| s.skill_id == sid) {
+                let pop_w = (screen.width() - 32.0).min(460.0).max(300.0);
+                let pos_x = anchor.left().clamp(screen.left() + 14.0, (screen.right() - pop_w - 14.0).max(screen.left() + 14.0));
+                let pos_y = if anchor.bottom() + 200.0 <= screen.bottom() - 12.0 {
+                    anchor.bottom() + 6.0
+                } else {
+                    (anchor.top() - 210.0).max(screen.top() + 12.0)
+                };
+                let mut close_pop = false;
+                let area_resp = egui::Area::new(egui::Id::new("vet_skill_popover"))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(egui::pos2(pos_x, pos_y))
+                    .show(ctx, |ui| {
+                        egui::Frame::new()
+                            .fill(p.popover_bg)
+                            .stroke(Stroke::new(1.5_f32, if sk.is_dead { p.error_text } else { p.accent_green }))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                let iw = (pop_w - 24.0).max(260.0);
+                                ui.set_width(iw);
+                                row_split_right(
+                                    ui,
+                                    24.0,
+                                    |ui| {
+                                        if btn_secondary(ui, "✕").clicked() {
+                                            close_pop = true;
+                                        }
+                                    },
+                                    |ui| {
+                                        ui.label(RichText::new(&sk.name).strong().size(14.0));
+                                        color_pill(ui, &sk.skill_type_label, p.pill_blue_bg, p.pill_blue_fg);
+                                        if sk.is_dead {
+                                            color_pill(ui, &sk.status_note, p.danger_bg, p.error_text);
+                                        }
+                                    },
+                                );
+                                ui.add_space(4.0);
+                                if !sk.human_description.is_empty() {
+                                    ui.add(egui::Label::new(RichText::new(&sk.human_description).size(12.0)).wrap());
+                                }
+                                if !sk.description.is_empty() {
+                                    ui.add_space(4.0);
+                                    ui.add(egui::Label::new(RichText::new(&sk.description).size(11.5).color(p.text_muted)).wrap());
+                                }
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!("~{} TT pts · Proc {}%", sk.expected_tt_pts, sk.reliability_pct))
+                                        .strong()
+                                        .size(11.5)
+                                        .color(if sk.is_dead { p.error_text } else { p.accent_green_text }),
+                                );
+                            });
+                    });
+                let pop_rect = area_resp.response.rect;
+                let inside = ctx.input(|i| i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()).is_some_and(|pt| pop_rect.contains(pt)));
+                if close_pop || (!just_clicked && ctx.input(|i| i.pointer.primary_clicked()) && !inside) {
+                    self.vet_selected_skill_id = None;
+                    self.vet_selected_skill_anchor = None;
+                }
+            }
+        }
+    }
+
+    fn render_current_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = theme::palette();
         ui.label(RichText::new(i18n::t("current.title")).strong().size(16.0));
         ui.label(
@@ -2475,7 +3567,8 @@ impl UmaBestApp {
         );
         ui.add_space(10.0);
 
-        for cat in &self.core.plan.current_team.categories {
+        let mut open_vet: Option<(usize, usize)> = None;
+        for (cat_idx, cat) in self.core.plan.current_team.categories.iter().enumerate() {
             card_box(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&cat.category_name_ru).strong().size(15.0));
@@ -2491,19 +3584,39 @@ impl UmaBestApp {
                 ui.columns(cat.runners.len().max(1), |cols| {
                     for (idx, run) in cat.runners.iter().enumerate() {
                         let ui = &mut cols[idx];
-                        egui::Frame::new()
+                        let card_resp = egui::Frame::new()
                             .fill(p.subcard_bg)
                             .stroke(Stroke::new(1.0_f32, if run.is_ace { p.accent_red } else { p.border }))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(&run.name).strong());
-                                    if run.is_ace {
-                                        color_pill(ui, "ACE", p.accent_red_pill_bg, p.accent_red_text);
+                                let card_w = ui.available_width();
+                                let text_w = (card_w - 44.0 - 8.0).max(110.0);
+                                ui.horizontal_top(|ui| {
+                                    if let Some(tex) = self.img_cache.get(ImageKey::Chara(run.chara_id, run.card_id), ctx) {
+                                        ui.add(egui::Image::new((tex.id(), tex.size_vec2())).fit_to_exact_size(Vec2::new(42.0, 50.0)));
+                                    } else {
+                                        placeholder_box(ui, Vec2::new(42.0, 50.0));
                                     }
-                                    color_pill(ui, &run.style_name, p.pill_blue_bg, p.pill_blue_fg);
+                                    ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(RichText::new(&run.name).strong());
+                                            if run.is_ace {
+                                                color_pill(ui, "ACE", p.accent_red_pill_bg, p.accent_red_text);
+                                            }
+                                            render_style_pill(ui, run.style_id, &run.style_name);
+                                            if run.dead_skill_count > 0 {
+                                                color_pill(
+                                                    ui,
+                                                    &i18n::tf("vet.card.dead_badge", &[&run.dead_skill_count.to_string()]),
+                                                    p.danger_bg,
+                                                    p.error_text,
+                                                );
+                                            }
+                                        });
+                                    });
                                 });
+                                ui.add_space(4.0);
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(i18n::tf(
@@ -2534,7 +3647,7 @@ impl UmaBestApp {
                                 let warn_suf = if run.warnings.is_empty() {
                                     String::new()
                                 } else {
-                                    format!(" · {}", run.warnings)
+                                    format!(" · ⚠ {}", run.warnings)
                                 };
                                 ui.add(
                                     egui::Label::new(
@@ -2543,17 +3656,31 @@ impl UmaBestApp {
                                             &[&run.surface_apt, &run.distance_apt, &run.style_apt, &warn_suf],
                                         ))
                                         .size(11.5)
-                                        .color(if run.warnings.is_empty() { p.text_muted } else { p.accent_red_text }),
+                                        .color(if run.warnings.is_empty() { p.text_muted } else { p.error_text }),
                                     )
                                     .wrap(),
                                 );
                             });
+                        let click = ui
+                            .interact(card_resp.response.rect, ui.make_persistent_id(format!("vet_card_{}_{}", cat_idx, idx)), egui::Sense::click())
+                            .on_hover_text(i18n::t("vet.card.click_tip"))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if click.clicked() {
+                            open_vet = Some((cat_idx, idx));
+                        }
                     }
                 });
             });
             ui.add_space(8.0);
         }
+        if let Some((c, i)) = open_vet {
+            self.modal_vet_key = Some((c, i));
+            self.vet_selected_skill_id = None;
+            self.vet_selected_skill_anchor = None;
+            ctx.request_repaint();
+        }
 
+        let mut open_plan_slot: Option<String> = None;
         ui.add_space(12.0);
         ui.label(RichText::new(i18n::t("upgrade.title")).strong().size(15.5));
         ui.add_space(6.0);
@@ -2574,20 +3701,33 @@ impl UmaBestApp {
                         ] {
                             ui.label(RichText::new(i18n::t(h_key)).strong().size(12.0).color(p.text_muted));
                         }
+                        ui.label(RichText::new("").size(12.0));
                         ui.end_row();
                         for u in &self.core.plan.upgrade_priorities {
                             ui.label(u.priority_rank.to_string());
                             ui.label(&u.category_name);
                             ui.label(&u.current_name);
-                            ui.label(RichText::new(&u.planned_name).strong());
+                            if btn_secondary(ui, &u.planned_name)
+                                .on_hover_text(i18n::t("upgrade.btn_open"))
+                                .clicked()
+                            {
+                                open_plan_slot = Some(u.slot_key.clone());
+                            }
                             let col = if u.gain >= 0.0 { p.accent_green_text } else { p.error_text };
                             ui.label(RichText::new(format!("{}{}", if u.gain >= 0.0 { "+" } else { "" }, u.gain.round() as i32)).strong().color(col));
                             ui.add(egui::Label::new(RichText::new(&u.action_summary).size(12.0)).wrap());
+                            if btn_primary(ui, &i18n::t("upgrade.btn_open")).clicked() {
+                                open_plan_slot = Some(u.slot_key.clone());
+                            }
                             ui.end_row();
                         }
                     });
             });
         });
+        if let Some(sk) = open_plan_slot {
+            self.open_runner_slot_modal(sk);
+            ctx.request_repaint();
+        }
     }
 
     fn render_friends_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -2639,6 +3779,51 @@ impl UmaBestApp {
         ui.add_space(8.0);
         let q = self.friend_search.trim().to_lowercase();
         let mut copy_req: Option<String> = None;
+
+        if !self.core.plan.multi_slot_rentals.is_empty() {
+            card_box(ui, |ui| {
+                ui.label(RichText::new(i18n::t("friends.multi_slot_title")).strong().size(14.0).color(p.accent_green_text));
+                ui.label(RichText::new(i18n::t("friends.multi_slot_sub")).size(11.5).color(p.text_muted));
+                ui.add_space(6.0);
+                for ms in self.core.plan.multi_slot_rentals.iter().take(6) {
+                    egui::Frame::new()
+                        .fill(p.subcard_bg)
+                        .stroke(Stroke::new(1.0_f32, p.border))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&ms.trainer_name).strong().size(12.5));
+                                color_pill(
+                                    ui,
+                                    &i18n::tf("friends.multi_slot_cnt", &[&ms.coverage_count.to_string()]),
+                                    p.accent_green_pill_bg,
+                                    p.accent_green_text,
+                                );
+                                if ms.is_following {
+                                    color_pill(ui, &i18n::t("plan.runner.in_friends"), p.pill_blue_bg, p.pill_blue_fg);
+                                }
+                                if btn_copy_chip(ui, &format!("ID: {}", ms.account_id)).clicked() {
+                                    copy_req = Some(ms.account_id.clone());
+                                }
+                                if !ms.support_card_name.is_empty() {
+                                    ui.label(RichText::new(format!("Support: {} (LB{})", ms.support_card_name, ms.support_lb)).size(11.5).color(p.text_secondary));
+                                }
+                                if !ms.parent_name.is_empty() {
+                                    ui.label(RichText::new(format!("Parent: {}", ms.parent_name)).size(11.5).color(p.text_secondary));
+                                }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                for sl in &ms.covered_slots {
+                                    color_pill(ui, sl, p.pill_neutral_bg, p.pill_neutral_fg);
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            });
+            ui.add_space(8.0);
+        }
 
         card_box(ui, |ui| {
             egui::ScrollArea::horizontal().id_salt("friends_scroll").show(ui, |ui| {
@@ -3941,10 +5126,26 @@ fn render_progress_bar(
     }
 }
 
+fn render_style_pill(ui: &mut egui::Ui, style_id: i32, style_name: &str) {
+    let (bg, fg) = theme::style_pill_colors(style_id);
+    color_pill(ui, style_name, bg, fg);
+}
+
 fn stat_card(ui: &mut egui::Ui, label: &str, value: &str, color: Color32, sub: Option<&str>) {
+    stat_card_with_tip(ui, label, value, color, sub, None);
+}
+
+fn stat_card_with_tip(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    color: Color32,
+    sub: Option<&str>,
+    tooltip: Option<&str>,
+) {
     let p = theme::palette();
     let min_w = (ui.available_width() - 28.0).max(0.0);
-    egui::Frame::new()
+    let resp = egui::Frame::new()
         .fill(p.card_bg)
         .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(CornerRadius::same(10))
@@ -3956,7 +5157,11 @@ fn stat_card(ui: &mut egui::Ui, label: &str, value: &str, color: Color32, sub: O
             if let Some(s) = sub {
                 ui.label(RichText::new(s).size(11.0).color(p.text_muted));
             }
-        });
+        })
+        .response;
+    if let Some(tip) = tooltip {
+        resp.on_hover_text(tip);
+    }
 }
 
 fn apt_chip(ui: &mut egui::Ui, label: &str, letter: &str, active: bool) {

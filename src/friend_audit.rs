@@ -265,6 +265,128 @@ pub fn analyze_friends(account: &AccountData, plan: &mut TeamTrialsPlan) {
 
     plan.friend_audit = entries;
     plan.friend_audit_summary = sum;
+    compute_multi_slot_rentals(account, plan);
+}
+
+pub fn compute_multi_slot_rentals(account: &AccountData, plan: &mut TeamTrialsPlan) {
+    struct Accum {
+        account_id: String,
+        trainer_name: String,
+        is_following: bool,
+        support_card_name: String,
+        support_lb: i32,
+        parent_name: String,
+        parent_blue_tags: Vec<String>,
+        parent_pink_tags: Vec<String>,
+        covered_slots: Vec<String>,
+        score: f64,
+    }
+    let mut map: HashMap<String, Accum> = HashMap::new();
+
+    for cp in &plan.categories {
+        for rp in &cp.runners {
+            let slot_lbl = format!("{}: {}", cp.category_name_ru, rp.name);
+            let mut slot_seen: HashSet<String> = HashSet::new();
+
+            if let Some(bc) = &rp.deck.borrow_card {
+                for ff in &account.following_friends {
+                    if ff.support_card_id == bc.support_card_id && ff.support_limit_break >= 4 {
+                        let aid = ff.viewer_id.to_string();
+                        slot_seen.insert(aid.clone());
+                        let ent = map.entry(aid.clone()).or_insert_with(|| Accum {
+                            account_id: aid,
+                            trainer_name: ff.name.clone(),
+                            is_following: true,
+                            support_card_name: bc.name.clone(),
+                            support_lb: ff.support_limit_break,
+                            parent_name: ff.parent_name.clone(),
+                            parent_blue_tags: ff.parent_blue_tags.clone(),
+                            parent_pink_tags: ff.parent_pink_tags.clone(),
+                            covered_slots: Vec::new(),
+                            score: 0.0,
+                        });
+                        if ent.support_card_name.is_empty() {
+                            ent.support_card_name = bc.name.clone();
+                            ent.support_lb = ff.support_limit_break;
+                        }
+                        if !ent.covered_slots.contains(&slot_lbl) {
+                            ent.covered_slots.push(slot_lbl.clone());
+                        }
+                        ent.score += 120.0;
+                    }
+                }
+            }
+
+            for (rank, cand) in rp.parents.uma_moe_candidates.iter().take(5).enumerate() {
+                if cand.account_id.is_empty() {
+                    continue;
+                }
+                let ent = map.entry(cand.account_id.clone()).or_insert_with(|| Accum {
+                    account_id: cand.account_id.clone(),
+                    trainer_name: cand.trainer_name.clone(),
+                    is_following: cand.is_following_friend,
+                    support_card_name: String::new(),
+                    support_lb: 0,
+                    parent_name: cand.main_name.clone(),
+                    parent_blue_tags: cand.blue_tags.clone(),
+                    parent_pink_tags: cand.pink_tags.clone(),
+                    covered_slots: Vec::new(),
+                    score: 0.0,
+                });
+                if cand.is_following_friend {
+                    ent.is_following = true;
+                }
+                if ent.parent_name.is_empty() && !cand.main_name.is_empty() {
+                    ent.parent_name = cand.main_name.clone();
+                }
+                if ent.parent_blue_tags.is_empty() && !cand.blue_tags.is_empty() {
+                    ent.parent_blue_tags = cand.blue_tags.clone();
+                }
+                if ent.parent_pink_tags.is_empty() && !cand.pink_tags.is_empty() {
+                    ent.parent_pink_tags = cand.pink_tags.clone();
+                }
+                if !ent.covered_slots.contains(&slot_lbl) {
+                    ent.covered_slots.push(slot_lbl.clone());
+                }
+                let weight = if slot_seen.contains(&cand.account_id) {
+                    95.0
+                } else {
+                    100.0 - (rank as f64) * 10.0
+                };
+                ent.score += weight + (cand.combined_score * 0.15);
+            }
+        }
+    }
+
+    let mut list: Vec<MultiSlotRentalItem> = map
+        .into_values()
+        .filter(|a| a.covered_slots.len() >= 2)
+        .map(|a| {
+            let cnt = a.covered_slots.len();
+            MultiSlotRentalItem {
+                account_id: a.account_id,
+                trainer_name: a.trainer_name,
+                is_following: a.is_following,
+                support_card_name: a.support_card_name,
+                support_lb: a.support_lb,
+                parent_name: a.parent_name,
+                parent_blue_tags: a.parent_blue_tags,
+                parent_pink_tags: a.parent_pink_tags,
+                covered_slots: a.covered_slots,
+                coverage_count: cnt,
+                score: (a.score * 10.0).round() / 10.0,
+            }
+        })
+        .collect();
+
+    list.sort_by(|a, b| {
+        b.coverage_count
+            .cmp(&a.coverage_count)
+            .then_with(|| b.is_following.cmp(&a.is_following))
+            .then_with(|| b.score.total_cmp(&a.score))
+    });
+    list.truncate(12);
+    plan.multi_slot_rentals = list;
 }
 
 fn verdict_order(v: &str) -> i32 {
@@ -273,5 +395,61 @@ fn verdict_order(v: &str) -> i32 {
         "duplicate" => 1,
         "keep_useful" => 2,
         _ => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multi_slot_rentals_finds_shared_trainers() {
+        let mut acc = AccountData::default();
+        acc.following_friends.push(FollowingFriend {
+            viewer_id: 777001,
+            name: "SharedHelper".into(),
+            support_card_id: 30028,
+            support_limit_break: 4,
+            ..Default::default()
+        });
+
+        let mut plan = TeamTrialsPlan::default();
+        let cand_shared = UmaMoeCandidate {
+            account_id: "888002".into(),
+            trainer_name: "MultiParent".into(),
+            main_name: "El Condor Pasa".into(),
+            combined_score: 220.0,
+            ..Default::default()
+        };
+        let mut r1 = RunnerPlan {
+            slot_key: "sprint_0".into(),
+            name: "Curren Chan".into(),
+            ..Default::default()
+        };
+        r1.deck.borrow_card = Some(DeckCardEntry { support_card_id: 30028, name: "Kitasan".into(), ..Default::default() });
+        r1.parents.uma_moe_candidates.push(cand_shared.clone());
+
+        let mut r2 = RunnerPlan {
+            slot_key: "mile_0".into(),
+            name: "Oguri Cap".into(),
+            ..Default::default()
+        };
+        r2.deck.borrow_card = Some(DeckCardEntry { support_card_id: 30028, name: "Kitasan".into(), ..Default::default() });
+        r2.parents.uma_moe_candidates.push(cand_shared);
+
+        plan.categories.push(CategoryPlan {
+            category_name_ru: "Sprint".into(),
+            runners: vec![r1],
+            ..Default::default()
+        });
+        plan.categories.push(CategoryPlan {
+            category_name_ru: "Mile".into(),
+            runners: vec![r2],
+            ..Default::default()
+        });
+
+        compute_multi_slot_rentals(&acc, &mut plan);
+        assert_eq!(plan.multi_slot_rentals.len(), 2);
+        assert!(plan.multi_slot_rentals.iter().all(|m| m.coverage_count == 2));
     }
 }

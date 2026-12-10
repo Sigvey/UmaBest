@@ -583,6 +583,8 @@ pub struct AppConfig {
     pub pinned_slots: HashMap<String, i32>,
     pub selected_local_parent1: HashMap<String, i64>,
     pub selected_rental_parent2: HashMap<String, String>,
+    #[serde(default)]
+    pub style_overrides: HashMap<String, i32>,
     pub preferred_scenario_id: i32,
     pub scenario_mode: String,
     pub onboarding_completed: bool,
@@ -603,6 +605,7 @@ impl Default for AppConfig {
             pinned_slots: HashMap::new(),
             selected_local_parent1: HashMap::new(),
             selected_rental_parent2: HashMap::new(),
+            style_overrides: HashMap::new(),
             preferred_scenario_id: 5,
             scenario_mode: "auto".to_string(),
             onboarding_completed: false,
@@ -906,9 +909,77 @@ pub struct CurrentRunnerEntry {
     pub distance_apt: String,
     pub style_apt: String,
     pub skill_count: i32,
+    pub dead_skill_count: i32,
+    pub skill_details: Vec<VeteranSkillAuditItem>,
     pub estimated_tt_score: f64,
     pub score_breakdown: TtScoreBreakdown,
     pub warnings: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct VeteranSkillAuditItem {
+    pub skill_id: i32,
+    pub icon_id: i32,
+    pub name: String,
+    pub color_tier: String,
+    pub skill_type_label: String,
+    pub is_compatible: bool,
+    pub is_sp_trap: bool,
+    pub is_dead: bool,
+    pub reliability_pct: i32,
+    pub expected_tt_pts: i32,
+    pub status_note: String,
+    pub effects_text: String,
+    pub conditions_text: String,
+    pub human_description: String,
+    pub description: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SupportLbSpike {
+    pub support_card_id: i32,
+    pub name: String,
+    pub type_name: String,
+    pub rarity_label: String,
+    pub cur_lb: i32,
+    pub next_lb: i32,
+    pub cur_level: i32,
+    pub next_level: i32,
+    pub cur_score: f64,
+    pub next_score: f64,
+    pub jump_pct: i32,
+    pub highlights: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MultiSlotRentalItem {
+    pub account_id: String,
+    pub trainer_name: String,
+    pub is_following: bool,
+    pub support_card_name: String,
+    pub support_lb: i32,
+    pub parent_name: String,
+    pub parent_blue_tags: Vec<String>,
+    pub parent_pink_tags: Vec<String>,
+    pub covered_slots: Vec<String>,
+    pub coverage_count: usize,
+    pub score: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WhatIfBuildResult {
+    pub style_id: i32,
+    pub style_name: String,
+    pub stats: HashMap<String, i32>,
+    pub delta_stats: HashMap<String, i32>,
+    pub sp_budget: i32,
+    pub rank_score: i32,
+    pub delta_rank: i32,
+    pub tt_score: f64,
+    pub delta_tt: f64,
+    pub wit_proc_pct: i32,
+    pub expected_procs: f64,
+    pub deck_cards: Vec<DeckCardEntry>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1008,6 +1079,8 @@ pub struct TeamTrialsPlan {
     pub upgrade_priorities: Vec<UpgradePriorityItem>,
     pub friend_audit: Vec<FriendAuditEntry>,
     pub friend_audit_summary: FriendAuditSummary,
+    pub support_lb_spikes: Vec<SupportLbSpike>,
+    pub multi_slot_rentals: Vec<MultiSlotRentalItem>,
     pub warnings: Vec<String>,
     pub scenario_mode: String,
     pub latest_scenario_id: i32,
