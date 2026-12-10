@@ -1,6 +1,7 @@
 use crate::affinity::AffinityCalculator;
 use crate::deck_opt::{BaseDeckPool, SupportDeckOptimizer};
 use crate::friend_audit::analyze_friends;
+use crate::i18n;
 use crate::models::*;
 use crate::parent_opt::{
     build_parent_plan, get_pink_distance_factor_name, get_pink_surface_factor_name, required_stars_for_aptitude,
@@ -57,12 +58,11 @@ pub fn build_optimal_plan(
     };
 
     if !account.is_loaded || account.owned_cards.is_empty() {
-        plan.warnings.push("Данные аккаунта (umadump) не загружены или пусты.".to_string());
+        plan.warnings.push(i18n::t("opt.warn_no_umadump"));
         return plan;
     }
     if !master.is_loaded {
-        plan.warnings
-            .push("Внимание: master.mdb не загружен, используется базовый режим по ID.".to_string());
+        plan.warnings.push(i18n::t("opt.warn_no_master"));
     }
 
     let (support_bonus_pct, team_multiplier) = compute_account_support_bonus_pct(account);
@@ -184,7 +184,7 @@ pub fn build_optimal_plan(
         let mut cp = CategoryPlan {
             category_index: cat,
             category_id: CATEGORY_IDS[cat].to_string(),
-            category_name_ru: CATEGORY_NAMES_RU[cat].to_string(),
+            category_name_ru: i18n::category_name(cat),
             category_name_en: CATEGORY_NAMES_EN[cat].to_string(),
             latest_scenario_short: latest_scen.short_name.clone(),
             ..Default::default()
@@ -547,8 +547,10 @@ fn evaluate_card_for_slot(
         if aw.need_rank > oc.talent_level {
             let a_ev = evaluate_skill(master, aw.skill_id, cat, style_id, best_wit, oc.rarity, 1);
             if a_ev.is_compatible && a_ev.expected_tt_score >= 700.0 {
-                ev.awakening_notes
-                    .push(format!("Потенциал Lv{} откроет: {}", aw.need_rank, master.get_skill_name(aw.skill_id)));
+                ev.awakening_notes.push(i18n::tf(
+                    "opt.awakening_unlock",
+                    &[&aw.need_rank.to_string(), &master.get_skill_name(aw.skill_id)],
+                ));
             }
         }
     }
@@ -867,7 +869,7 @@ fn build_current_veterans_team(master: &MasterData, account: &AccountData, team_
             let final_ve = score_veteran(master, v, cat, ve.style_id, surf, dist, st_apt, has_clash, false, team_multiplier);
             list.push(CurrentRunnerEntry {
                 category_index: cat,
-                category_name: CATEGORY_NAMES_RU[cat].to_string(),
+                category_name: i18n::category_name(cat),
                 trained_chara_id: v.trained_chara_id,
                 card_id: v.card_id,
                 chara_id: v.chara_id,
@@ -909,7 +911,7 @@ fn build_current_veterans_team(master: &MasterData, account: &AccountData, team_
         ct.categories.push(CategoryPlanLite {
             category_index: cat,
             category_id: CATEGORY_IDS[cat].to_string(),
-            category_name_ru: CATEGORY_NAMES_RU[cat].to_string(),
+            category_name_ru: i18n::category_name(cat),
             runners: list,
             total_category_score: cat_sum.round(),
         });
@@ -949,12 +951,17 @@ fn score_veteran<'a>(
         team_multiplier, 0.0, 0.0,
     );
 
-    if cat == 3 && v.stamina < 800 { warns.push("мало стамины для Long".to_string()); }
-    if cat == 2 && v.stamina < 650 { warns.push("риск по стамине на Med".to_string()); }
-    if surf < 7 { warns.push(format!("поверхность {}", aptitude_letter(surf))); }
-    if dist < 7 { warns.push(format!("дистанция {}", aptitude_letter(dist))); }
-    if has_clash { warns.push("дубль стиля (Good Pos риск)".to_string()); }
-    if v.wiz < 600 { warns.push(format!("низкий Wit ({} -> прок ~{}%)", v.wiz, bd.projected_wit_proc_pct)); }
+    if cat == 3 && v.stamina < 800 { warns.push(i18n::t("opt.vet_warn_long_sta")); }
+    if cat == 2 && v.stamina < 650 { warns.push(i18n::t("opt.vet_warn_med_sta")); }
+    if surf < 7 { warns.push(i18n::tf("opt.vet_warn_surf", &[aptitude_letter(surf)])); }
+    if dist < 7 { warns.push(i18n::tf("opt.vet_warn_dist", &[aptitude_letter(dist)])); }
+    if has_clash { warns.push(i18n::t("opt.vet_warn_style_dup")); }
+    if v.wiz < 600 {
+        warns.push(i18n::tf(
+            "opt.vet_warn_low_wit",
+            &[&v.wiz.to_string(), &bd.projected_wit_proc_pct.to_string()],
+        ));
+    }
 
     VetEval {
         vet: v,
@@ -980,14 +987,14 @@ fn build_upgrade_priorities(plan: &TeamTrialsPlan) -> Vec<UpgradePriorityItem> {
                 category_name: pc.category_name_ru.clone(),
                 current_name: cur
                     .map(|x| format!("{} ({})", x.name, x.rank_score))
-                    .unwrap_or_else(|| "Пустой слот".to_string()),
+                    .unwrap_or_else(|| i18n::t("opt.empty_slot")),
                 current_score: cur_score as i32,
                 planned_name: rp.name.clone(),
                 planned_score: rp.expected_tt_score,
                 gain,
-                action_summary: format!(
-                    "Перетренировать {} ({}) в {}, дека: {}",
-                    rp.name, rp.style_name, rp.scenario_short_name, rp.deck.deck_pattern
+                action_summary: i18n::tf(
+                    "opt.upgrade_action",
+                    &[&rp.name, &rp.style_name, &rp.scenario_short_name, &rp.deck.deck_pattern],
                 ),
             });
         }
@@ -1015,20 +1022,23 @@ fn build_recommended_skills(
 
     if let Some(mc) = &ce.card.master {
         if mc.unique_skill_id > 0 {
-            add_skill_item(master, &mut result, &mut seen_ids, mc.unique_skill_id, "rainbow", "Своя ульта", false, cat, style_id, wit, rarity, u_lv, true);
+            let src = i18n::t("opt.skill_src_own_unique");
+            add_skill_item(master, &mut result, &mut seen_ids, mc.unique_skill_id, "rainbow", &src, false, cat, style_id, wit, rarity, u_lv, true, true);
         }
     }
     if let Some(p1) = &parents.parent_1 {
         if let Some(p1_card) = master.cards.get(&p1.card_id) {
             if p1_card.unique_skill_id > 0 {
-                add_skill_item(master, &mut result, &mut seen_ids, p1_card.unique_skill_id, "rainbow", "Покупная ульта (P1)", false, cat, style_id, wit, rarity, 1, false);
+                let src = i18n::t("opt.skill_src_p1_unique");
+                add_skill_item(master, &mut result, &mut seen_ids, p1_card.unique_skill_id, "rainbow", &src, false, cat, style_id, wit, rarity, 1, false, false);
             }
         }
     }
     if let Some(p2) = &parents.selected_rental_parent_2 {
         if let Some(p2_card) = master.cards.get(&p2.main_card_id) {
             if p2_card.unique_skill_id > 0 {
-                add_skill_item(master, &mut result, &mut seen_ids, p2_card.unique_skill_id, "rainbow", "Покупная ульта (P2)", false, cat, style_id, wit, rarity, 1, false);
+                let src = i18n::t("opt.skill_src_p2_unique");
+                add_skill_item(master, &mut result, &mut seen_ids, p2_card.unique_skill_id, "rainbow", &src, false, cat, style_id, wit, rarity, 1, false, false);
             }
         }
     }
@@ -1038,7 +1048,8 @@ fn build_recommended_skills(
         for ev in &mc.evolved_skills {
             let locked = ev.need_rank > ce.card.talent_level;
             let before = result.len();
-            add_skill_item(master, &mut result, &mut seen_ids, ev.skill_id, "pink", &format!("Эволюция (Пот. Lv{})", ev.need_rank), locked, cat, style_id, wit, rarity, 1, false);
+            let src = i18n::tf("opt.skill_src_evo", &[&ev.need_rank.to_string()]);
+            add_skill_item(master, &mut result, &mut seen_ids, ev.skill_id, "pink", &src, locked, cat, style_id, wit, rarity, 1, false, false);
             if result.len() > before && !locked {
                 evolved_ranks.insert(ev.need_rank);
             }
@@ -1056,19 +1067,22 @@ fn build_recommended_skills(
             }
             let locked = aw.need_rank > ce.card.talent_level;
             let dest = if is_gold { &mut gold_pool } else { &mut white_pool };
-            add_skill_item(master, dest, &mut seen_ids, aw.skill_id, if is_gold { "gold" } else { "white" }, &format!("Пробуждение Lv{}", aw.need_rank), locked, cat, style_id, wit, rarity, 1, false);
+            let src = i18n::tf("opt.skill_src_awake", &[&aw.need_rank.to_string()]);
+            add_skill_item(master, dest, &mut seen_ids, aw.skill_id, if is_gold { "gold" } else { "white" }, &src, locked, cat, style_id, wit, rarity, 1, false, false);
         }
     }
 
     for dc in &deck.cards {
         let Some(msc) = master.support_cards.get(&dc.support_card_id) else { continue };
         for &sk_id in &msc.event_skill_ids {
-            add_skill_item(master, &mut gold_pool, &mut seen_ids, sk_id, "gold", &format!("Ивент: {}", short_card_name(&dc.name)), false, cat, style_id, wit, rarity, 1, false);
+            let src = i18n::tf("opt.skill_src_event", &[&short_card_name(&dc.name)]);
+            add_skill_item(master, &mut gold_pool, &mut seen_ids, sk_id, "gold", &src, false, cat, style_id, wit, rarity, 1, false, false);
         }
         for &sk_id in &msc.hint_skill_ids {
             let is_gold = master.skills.get(&sk_id).is_some_and(|s| s.rarity == 2);
             let dest = if is_gold { &mut gold_pool } else { &mut white_pool };
-            add_skill_item(master, dest, &mut seen_ids, sk_id, if is_gold { "gold" } else { "white" }, &format!("Хинт: {}", short_card_name(&dc.name)), false, cat, style_id, wit, rarity, 1, false);
+            let src = i18n::tf("opt.skill_src_hint", &[&short_card_name(&dc.name)]);
+            add_skill_item(master, dest, &mut seen_ids, sk_id, if is_gold { "gold" } else { "white" }, &src, false, cat, style_id, wit, rarity, 1, false, false);
         }
     }
 
@@ -1099,6 +1113,7 @@ fn add_skill_item(
     chara_rarity: i32,
     skill_lv: i32,
     force_include: bool,
+    is_own_unique: bool,
 ) {
     if skill_id <= 0 || seen_ids.contains(&skill_id) {
         return;
@@ -1116,6 +1131,7 @@ fn add_skill_item(
         color_tier: color_tier.to_string(),
         source: source.to_string(),
         is_locked,
+        is_own_unique,
         reliability_pct: (ev.reliability * 100.0).round() as i32,
         expected_tt_score: ev.expected_tt_score.round() as i32,
         ..Default::default()
@@ -1150,7 +1166,7 @@ fn build_locked_awakening_items(
             description: ms.map(|s| s.description.clone()).unwrap_or_default(),
             rarity: ms.map(|s| s.rarity).unwrap_or(1),
             color_tier: if is_gold { "gold" } else { "white" }.to_string(),
-            source: format!("Потенциал Lv{}", aw.need_rank),
+            source: i18n::tf("opt.skill_src_pot", &[&aw.need_rank.to_string()]),
             is_locked: true,
             reliability_pct: (a_ev.reliability * 100.0).round() as i32,
             expected_tt_score: a_ev.expected_tt_score.round() as i32,
@@ -1177,7 +1193,7 @@ fn evaluate_budgeted_skills(
         if sk.is_locked {
             continue;
         }
-        let is_free_own = sk.source == "Своя ульта";
+        let is_free_own = sk.is_own_unique;
         if !is_free_own {
             if bought >= sp_budget_count {
                 continue;
@@ -1199,7 +1215,7 @@ fn has_concentration_skill(rec_skills: &[RecommendedSkillItem], sp_budget_count:
         if sk.is_locked {
             continue;
         }
-        if sk.source != "Своя ульта" {
+        if !sk.is_own_unique {
             if bought >= sp_budget_count {
                 continue;
             }
@@ -1307,16 +1323,16 @@ fn build_runner_notes(oc: &OwnedCard, cat: usize, aw_notes: &[String]) -> String
     let mut notes = Vec::new();
     if let Some(mc) = &oc.master {
         if mc.get_surface_aptitude(cat) < 7 {
-            notes.push("Поднять поверхность до A через перентов".to_string());
+            notes.push(i18n::t("opt.build_note_surf"));
         }
         if mc.get_distance_aptitude(cat) < 7 {
-            notes.push("Поднять дистанцию до A через перентов".to_string());
+            notes.push(i18n::t("opt.build_note_dist"));
         } else {
-            notes.push("Искать S-дистанцию на вдохновении".to_string());
+            notes.push(i18n::t("opt.build_note_s_rank"));
         }
     }
     if cat >= 2 {
-        notes.push("Обязателен 1+ Gold Recovery".to_string());
+        notes.push(i18n::t("opt.build_note_gold_rec"));
     }
     if let Some(first) = aw_notes.first() {
         notes.push(first.clone());
@@ -1327,21 +1343,21 @@ fn build_runner_notes(oc: &OwnedCard, cat: usize, aw_notes: &[String]) -> String
 fn build_scenario_reason(cat_index: usize, scen: &MasterScenario, deck: &SupportDeckPlan, diff_vs_latest: f64) -> String {
     if scen.is_latest {
         return if cat_index >= 2 {
-            "Высокие капы статов (1500 Spd / 1400 Sta / 1500 Pow) и богини делают Grand Masters оптимумом для длинных/средних дистанций."
-                .to_string()
+            i18n::t("opt.gm_reason_long_med")
         } else {
-            "Сбалансированный прирост статов (1500 Spd / 1500 Pow) и бонусы богинь обгоняют предыдущие сценарии.".to_string()
+            i18n::t("opt.gm_reason_default")
         };
     }
     if scen.scenario_id == 3 {
         let mut reasons = Vec::new();
         if diff_vs_latest > 0.0 {
-            reasons.push(format!("+{} TT к новейшему (Grand Masters)", diff_vs_latest.round() as i32));
+            let d = (diff_vs_latest.round() as i32).to_string();
+            reasons.push(i18n::tf("opt.prev_better_diff", &[&d, "Grand Masters"]));
         }
-        reasons.push("кап Speed 1600 и песни дают больше дешёвых скиллов и SP".to_string());
+        reasons.push(i18n::t("opt.gc_reason_cap_sp"));
         for c in &deck.cards {
             if c.support_card_id == 30052 && !c.is_borrow {
-                reasons.push(format!("своя Light Hello LB{} в слоте (освобождает Borrow под топ SSR)", c.limit_break));
+                reasons.push(i18n::tf("opt.gc_reason_own_hello", &[&c.limit_break.to_string()]));
                 break;
             }
         }
@@ -1351,13 +1367,19 @@ fn build_scenario_reason(cat_index: usize, scen: &MasterScenario, deck: &Support
         return reasons.join(" · ");
     }
     if scen.scenario_id == 4 {
-        return format!(
-            "Высокий Race Bonus деки (+{}%) и магазин хинтов приносят больше скиллов (+{} TT vs GM)",
-            deck.total_race_bonus,
-            diff_vs_latest.round() as i32
+        return i18n::tf(
+            "opt.tb_reason",
+            &[
+                &deck.total_race_bonus.to_string(),
+                &(diff_vs_latest.round() as i32).to_string(),
+                "GM",
+            ],
         );
     }
-    format!("{}: +{} TT против новейшего сценария", scen.short_name, diff_vs_latest.round() as i32)
+    i18n::tf(
+        "opt.prev_better_generic",
+        &[&scen.short_name, &(diff_vs_latest.round() as i32).to_string()],
+    )
 }
 
 fn populate_category_scenario_summary(
@@ -1430,7 +1452,7 @@ fn populate_category_scenario_summary(
                 String::new()
             }
         } else {
-            format!("{} даёт максимум очков на {} (при ваших картах и капах статов).", selected.short_name, cp.category_name_ru)
+            i18n::tf("opt.cat_best_reason", &[&selected.short_name, &cp.category_name_ru])
         };
     }
     cp.scenario_comparisons = comps;

@@ -1,5 +1,5 @@
+use crate::i18n;
 use crate::models::*;
-use crate::skill_desc::{format_conditions, format_effects, get_skill_type_label};
 use crate::skill_eval::parse_skill_compat;
 use crate::sqlite_native::{prepare_safe_copy, SqliteApi};
 use std::collections::HashMap;
@@ -75,8 +75,7 @@ pub fn load_master_db(configured_path: &str, app_dir: &Path) -> MasterData {
     let resolved = find_master_db_path(configured_path, app_dir);
     let Some(resolved_path) = resolved else {
         data.is_loaded = false;
-        data.load_message =
-            "master.mdb не найден. Укажите путь в настройках (или запустите Steam-версию игры хотя бы раз).".to_string();
+        data.load_message = i18n::t("master.err_not_found");
         seed_fallback_scenarios(&mut data);
         seed_curated_fallbacks(&mut data);
         return data;
@@ -88,7 +87,7 @@ pub fn load_master_db(configured_path: &str, app_dir: &Path) -> MasterData {
         Ok(p) => p,
         Err(e) => {
             data.is_loaded = false;
-            data.load_message = format!("Ошибка доступа к master.mdb: {}", e);
+            data.load_message = i18n::tf("master.err_access", &[&e]);
             seed_fallback_scenarios(&mut data);
             seed_curated_fallbacks(&mut data);
             return data;
@@ -110,7 +109,7 @@ pub fn load_master_db(configured_path: &str, app_dir: &Path) -> MasterData {
         Ok(h) => h,
         Err(e) => {
             data.is_loaded = false;
-            data.load_message = format!("Не удалось открыть master.mdb: {}", e);
+            data.load_message = i18n::tf("master.err_open", &[&e]);
             seed_fallback_scenarios(&mut data);
             seed_curated_fallbacks(&mut data);
             return data;
@@ -193,9 +192,6 @@ pub fn load_master_db(configured_path: &str, app_dir: &Path) -> MasterData {
                 ..Default::default()
             };
             parse_skill_compat(&mut s);
-            s.cached_skill_type_label = get_skill_type_label(&s);
-            s.cached_effects_text = format_effects(&s);
-            s.cached_conditions_text = format_conditions(&s);
             data.skills.insert(s.skill_id, s);
         },
     );
@@ -482,13 +478,15 @@ pub fn load_master_db(configured_path: &str, app_dir: &Path) -> MasterData {
 
     seed_curated_fallbacks(&mut data);
     data.is_loaded = true;
-    data.load_message = format!(
-        "master.mdb загружен: {} карт персов, {} карт поддержки, {} скиллов, {} факторов, {} сценариев",
-        data.cards.len(),
-        data.support_cards.len(),
-        data.skills.len(),
-        data.factors.len(),
-        data.scenarios.len()
+    data.load_message = i18n::tf(
+        "master.loaded_summary",
+        &[
+            &data.cards.len().to_string(),
+            &data.support_cards.len().to_string(),
+            &data.skills.len().to_string(),
+            &data.factors.len().to_string(),
+            &data.scenarios.len().to_string(),
+        ],
     );
     data
 }
@@ -502,7 +500,7 @@ pub fn scenario_short_name(id: i32, raw_name: &str) -> String {
         5 => "Grand Masters".to_string(),
         _ => {
             if raw_name.is_empty() {
-                format!("Сценарий #{}", id)
+                i18n::tf("master.scenario_fallback", &[&id.to_string()])
             } else {
                 raw_name.to_string()
             }
@@ -572,21 +570,21 @@ fn seed_fallback_scenarios(data: &mut MasterData) {
 }
 
 fn seed_curated_fallbacks(data: &mut MasterData) {
-    apply_curated(data, 30028, 22.0, "Топ Speed-карта, Professor of Curvature, макс. Specialty Priority", &[200331]);
-    apply_curated(data, 30016, 20.0, "Лучший Stamina SSR, Swinging Maestro (Gold Recovery для Med/Long)", &[200351]);
-    apply_curated(data, 30010, 20.0, "Топ Wit SSR, Speed Star (Pace/TT)", &[200581]);
+    apply_curated(data, 30028, 22.0, "curated.30028", &[200331]);
+    apply_curated(data, 30016, 20.0, "curated.30016", &[200351]);
+    apply_curated(data, 30010, 20.0, "curated.30010", &[200581]);
     apply_curated(data, 30025, 10.0, "Special Week Speed SSR, Gourmand (Pace recovery)", &[200591]);
     apply_curated(data, 30001, 10.0, "Suzuka Speed, Concentration / Left-Handed", &[200461]);
-    apply_curated(data, 30021, 10.0, "Tazuna Pal (URA Link), Concentration + энергия/снятие дебаффов", &[200461]);
-    apply_curated(data, 30009, 12.0, "Biko Pegasus Speed, высокий Training Effectiveness", &[]);
-    apply_curated(data, 30011, 11.0, "Sakura Bakushin O Speed, Sprint/Front буст", &[]);
-    apply_curated(data, 30036, 10.0, "Riko Kashimoto Pal (Unity Cup Link), стабильность/стамина", &[]);
+    apply_curated(data, 30021, 10.0, "curated.30021", &[200461]);
+    apply_curated(data, 30009, 12.0, "curated.30009", &[]);
+    apply_curated(data, 30011, 11.0, "curated.30011", &[]);
+    apply_curated(data, 30036, 10.0, "curated.30036", &[]);
     apply_curated(data, 30040, 14.0, "Nice Nature Wit, On Your Left! + 15% Race Bonus", &[]);
-    apply_curated(data, 30052, 12.0, "Light Hello Pal (Grand Live Link), Skill Pt и музыкальные статы", &[]);
-    apply_curated(data, 30086, 17.0, "Narita Top Road Speed, высокий Race/Training бонус (топ MANT/GM)", &[]);
-    apply_curated(data, 30107, 17.0, "Maruzensky Speed SSR, Top Runner / Front скиллы", &[]);
-    apply_curated(data, 30134, 20.0, "Mejiro Ramonu Wit SSR, топ Training Eff & скиллы", &[]);
-    apply_curated(data, 30137, 14.0, "Progenitors and Guides Group (Grandmasters Link), фрагменты богинь", &[]);
+    apply_curated(data, 30052, 12.0, "curated.30052", &[]);
+    apply_curated(data, 30086, 17.0, "curated.30086", &[]);
+    apply_curated(data, 30107, 17.0, "curated.30107", &[]);
+    apply_curated(data, 30134, 20.0, "curated.30134", &[]);
+    apply_curated(data, 30137, 14.0, "curated.30137", &[]);
     apply_curated(data, 30145, 16.0, "Agnes Tachyon Speed SSR", &[]);
 }
 

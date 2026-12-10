@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const CATEGORY_IDS: [&str; 5] = ["sprint", "mile", "medium", "long", "dirt"];
-pub const CATEGORY_NAMES_RU: [&str; 5] = ["Спринт", "Миля", "Средние", "Длинные", "Грязь (Dirt)"];
 pub const CATEGORY_NAMES_EN: [&str; 5] = ["Sprint", "Mile", "Medium", "Long", "Dirt"];
 pub const STYLE_IDS: [i32; 4] = [1, 2, 3, 4];
 
@@ -122,9 +121,6 @@ pub struct MasterSkill {
     pub req_distance_type: i32,
     pub req_ground_type: i32,
     pub req_running_style: i32,
-    pub cached_skill_type_label: String,
-    pub cached_effects_text: String,
-    pub cached_conditions_text: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -510,6 +506,7 @@ pub struct AppConfig {
     pub preferred_scenario_id: i32,
     pub scenario_mode: String,
     pub onboarding_completed: bool,
+    pub language: String,
 }
 
 impl Default for AppConfig {
@@ -528,6 +525,7 @@ impl Default for AppConfig {
             preferred_scenario_id: 5,
             scenario_mode: "auto".to_string(),
             onboarding_completed: false,
+            language: "ru".to_string(),
         }
     }
 }
@@ -552,6 +550,7 @@ pub struct RecommendedSkillItem {
     pub reliability_pct: i32,
     pub expected_tt_score: i32,
     pub is_locked: bool,
+    pub is_own_unique: bool,
 }
 
 #[derive(Clone, Debug, Default)]

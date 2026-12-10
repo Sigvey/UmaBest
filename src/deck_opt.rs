@@ -1,3 +1,4 @@
+use crate::i18n;
 use crate::master_db::compute_support_effects;
 use crate::models::*;
 use crate::skill_desc::populate_skill_item;
@@ -59,7 +60,7 @@ impl<'a> SupportDeckOptimizer<'a> {
         };
 
         if account.owned_supports.is_empty() {
-            plan.deck_pattern = "Нет карт поддержки".to_string();
+            plan.deck_pattern = i18n::t("deck.no_supports");
             return plan;
         }
 
@@ -151,7 +152,7 @@ impl<'a> SupportDeckOptimizer<'a> {
                 let tag = if c.is_borrow {
                     format!("{} (Borrow)", c.scenario_bonus_note)
                 } else {
-                    format!("{} (своя LB{})", c.scenario_bonus_note, c.limit_break)
+                    i18n::tf("deck.own_bonus_fmt", &[&c.scenario_bonus_note, &c.limit_break.to_string()])
                 };
                 if !bonus_notes.contains(&tag) {
                     bonus_notes.push(tag);
@@ -191,11 +192,11 @@ impl<'a> SupportDeckOptimizer<'a> {
 
         if let (Some(t), Some(sc)) = (trainee, resolved_scen) {
             if sc.link_chara_ids.contains(&t.chara_id) {
-                bonus_notes.push(format!("Trainee = Link-персонаж ({})", t.chara_name));
+                bonus_notes.push(i18n::tf("deck.link_trainee", &[&t.chara_name]));
             }
         }
         if sid == 4 {
-            bonus_notes.push(format!("Суммарный Race Bonus колоды: +{}%", total_rb));
+            bonus_notes.push(i18n::tf("deck.total_rb", &[&total_rb.to_string()]));
         } else if total_rb > 0 {
             bonus_notes.push(format!("Race Bonus: +{}%", total_rb));
         }
@@ -298,17 +299,17 @@ impl<'a> SupportDeckOptimizer<'a> {
         if sid == 5 {
             if sc_id == 30137 {
                 score += 55.0 + (lb as f64) * 5.0;
-                scen_note = "★ Link-карта Grand Masters".to_string();
+                scen_note = i18n::t("deck.link_gm");
             } else if matches!(sc_id, 30052 | 10083 | 30036 | 10060 | 30021 | 10021 | 20021 | 10022) {
                 score -= 18.0;
             }
         } else if sid == 3 {
             if sc_id == 30052 {
                 score += 52.0 + (lb as f64) * 5.0;
-                scen_note = "★ Link-карта Grand Concert".to_string();
+                scen_note = i18n::t("deck.link_gc");
             } else if sc_id == 10083 {
                 score += 28.0;
-                scen_note = "Link-карта Grand Concert (R)".to_string();
+                scen_note = i18n::t("deck.link_gc_r");
             } else if matches!(sc_id, 30137 | 30036 | 10060 | 30021 | 10021 | 20021 | 10022) {
                 score -= 18.0;
             }
@@ -316,7 +317,7 @@ impl<'a> SupportDeckOptimizer<'a> {
                 if sc.link_chara_ids.contains(&msc.chara_id) {
                     score += 9.0;
                     if scen_note.is_empty() {
-                        scen_note = "★ Link-персонаж Grand Concert".to_string();
+                        scen_note = i18n::t("deck.link_gc_chara");
                     }
                 }
             }
@@ -329,10 +330,10 @@ impl<'a> SupportDeckOptimizer<'a> {
         } else if sid == 2 {
             if sc_id == 30036 {
                 score += 45.0 + (lb as f64) * 4.0;
-                scen_note = "★ Link-карта Unity Cup".to_string();
+                scen_note = i18n::t("deck.link_uc");
             } else if sc_id == 10060 {
                 score += 22.0;
-                scen_note = "Link-карта Unity Cup (R)".to_string();
+                scen_note = i18n::t("deck.link_uc_r");
             } else if matches!(sc_id, 30137 | 30052 | 10083) {
                 score -= 16.0;
             }
@@ -340,13 +341,13 @@ impl<'a> SupportDeckOptimizer<'a> {
                 if sc.link_chara_ids.contains(&msc.chara_id) {
                     score += 6.5;
                     if scen_note.is_empty() {
-                        scen_note = "★ Link-персонаж Unity Cup".to_string();
+                        scen_note = i18n::t("deck.link_uc_chara");
                     }
                 }
             }
         } else if sc_id == 30021 || sc_id == 20021 {
             score += 35.0 + (lb as f64) * 3.0;
-            scen_note = "★ Link-карта URA Finale".to_string();
+            scen_note = i18n::t("deck.link_ura");
         } else if matches!(sc_id, 30137 | 30052 | 10083 | 30036) {
             score -= 14.0;
         }
@@ -374,7 +375,11 @@ impl<'a> SupportDeckOptimizer<'a> {
         if s.wit_bonus > 0.0 { stat_bonuses.push(format!("Wit +{}", s.wit_bonus as i32)); }
 
         let reason = if !msc.curated_role_note.is_empty() {
-            msc.curated_role_note.clone()
+            if msc.curated_role_note.starts_with("curated.") {
+                i18n::t(&msc.curated_role_note)
+            } else {
+                msc.curated_role_note.clone()
+            }
         } else {
             format!(
                 "{} Lv{} (LB{}), Friend +{}%, TE +{}%, Spec {}",
@@ -433,7 +438,7 @@ impl<'a> SupportDeckOptimizer<'a> {
                 description: sk_obj.map(|s| s.description.clone()).unwrap_or_default(),
                 rarity,
                 color_tier,
-                source: if is_evt { "Ивент карты" } else { "Хинт карты" }.to_string(),
+                source: if is_evt { i18n::t("deck.source_event") } else { i18n::t("deck.source_hint") },
                 reliability_pct: (ev.reliability * 100.0).round() as i32,
                 expected_tt_score: ev.expected_tt_score.round() as i32,
                 ..Default::default()

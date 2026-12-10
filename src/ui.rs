@@ -1,4 +1,5 @@
 use crate::affinity::AffinityCalculator;
+use crate::i18n;
 use crate::img_cache::{ImageCache, ImageKey};
 use crate::master_db::load_master_db;
 use crate::models::*;
@@ -69,6 +70,7 @@ impl AppCore {
             (p, existed)
         };
         let config = load_or_create_config(&config_path);
+        i18n::init(&app_dir, &data_root, &config.language);
 
         let cache_dir = data_root.join("cache");
         let _ = fs::create_dir_all(&cache_dir);
@@ -164,6 +166,18 @@ fn load_or_create_config(path: &Path) -> AppConfig {
         }
     }
     AppConfig::default()
+}
+
+pub fn init_i18n_early(app_dir: &Path) {
+    let data_root = resolve_data_root(app_dir);
+    let portable_cfg = app_dir.join("umabest_config.json");
+    let config_path = if portable_cfg.is_file() {
+        portable_cfg
+    } else {
+        data_root.join("umabest_config.json")
+    };
+    let cfg = load_or_create_config(&config_path);
+    i18n::init(app_dir, &data_root, &cfg.language);
 }
 
 fn resolve_umadump_dir(config: &AppConfig, app_dir: &Path) -> PathBuf {
@@ -335,18 +349,19 @@ impl UmaBestApp {
 
     fn install_umadump_exe(&mut self, src_path: &Path) -> Result<String, String> {
         if !src_path.is_file() {
-            return Err("Перетащите файл (не папку) umadump.exe.".to_string());
+            return Err(i18n::t("install.err_not_file"));
         }
         let is_exe = src_path
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
         if !is_exe {
-            return Err("Нужен исполняемый файл .exe (umadump.exe).".to_string());
+            return Err(i18n::t("install.err_not_exe"));
         }
 
         let target_dir = resolve_umadump_dir(&self.core.config, &self.core.app_dir);
-        fs::create_dir_all(&target_dir).map_err(|e| format!("Не удалось создать папку {}: {}", target_dir.display(), e))?;
+        let td_str = target_dir.display().to_string();
+        fs::create_dir_all(&target_dir).map_err(|e| i18n::tf("install.err_mkdir", &[&td_str, &e.to_string()]))?;
         let dst_path = target_dir.join("umadump.exe");
 
         let same_file = match (fs::canonicalize(src_path), fs::canonicalize(&dst_path)) {
@@ -354,7 +369,7 @@ impl UmaBestApp {
             _ => false,
         };
         if !same_file {
-            fs::copy(src_path, &dst_path).map_err(|e| format!("Ошибка копирования: {}", e))?;
+            fs::copy(src_path, &dst_path).map_err(|e| i18n::tf("install.err_copy", &[&e.to_string()]))?;
         }
 
         let dst_str = dst_path.to_string_lossy().into_owned();
@@ -367,12 +382,27 @@ impl UmaBestApp {
         self.core.reload_data(false);
         self.sync_config_fields();
 
-        Ok(format!("umadump.exe установлен в {}", dst_str))
+        Ok(i18n::tf("install.ok", &[&dst_str]))
+    }
+
+    fn switch_language(&mut self, ctx: &egui::Context, code: &str) {
+        if i18n::set_locale(code) {
+            let meta = i18n::current_meta();
+            self.core.config.language = meta.code.clone();
+            self.core.save_config();
+            self.borrow_status.clear();
+            self.key_test_msg.clear();
+            self.cfg_save_msg.clear();
+            self.setup_status_msg.clear();
+            self.core.recalculate_plan();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(i18n::t("app.window_title")));
+            self.show_toast(i18n::tf("toast.lang_changed", &[&meta.name]));
+        }
     }
 
     fn start_key_test(&mut self, raw_key: &str) {
         self.key_test_ok = None;
-        self.key_test_msg = "Проверка...".to_string();
+        self.key_test_msg = i18n::t("settings.testing");
         let umamoe = Arc::clone(&self.core.umamoe);
         let key = raw_key.trim().to_string();
         let tx = self.bg_tx.clone();
@@ -410,7 +440,7 @@ impl UmaBestApp {
 
     fn copy_with_toast(&mut self, ctx: &egui::Context, text: &str, label: &str) {
         ctx.copy_text(text.to_string());
-        self.show_toast(format!("{} скопирован: {}", label, text));
+        self.show_toast(i18n::tf("toast.copied", &[label, text]));
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
@@ -419,7 +449,7 @@ impl UmaBestApp {
         }
         if self.core.dumper.take_reload_pending() {
             self.core.reload_data(false);
-            self.show_toast("Данные umadump обновлены!");
+            self.show_toast(i18n::t("toast.dump_updated"));
         }
         while let Ok(msg) = self.bg_rx.try_recv() {
             match msg {
@@ -485,7 +515,7 @@ impl UmaBestApp {
             return;
         }
         if self.core.config.uma_moe_api_key.trim().is_empty() {
-            self.show_toast("Укажите uma.moe API Key во вкладке Настройки!");
+            self.show_toast(i18n::t("toast.need_api_key"));
             return;
         }
         let mut slots: Vec<RunnerPlan> = Vec::new();
@@ -500,7 +530,7 @@ impl UmaBestApp {
         self.batch_running = true;
         self.batch_done = 0;
         self.batch_total = slots.len();
-        self.batch_msg = "Запуск подбора на uma.moe...".to_string();
+        self.batch_msg = i18n::t("bg.batch_start");
 
         let umamoe = Arc::clone(&self.core.umamoe);
         let master = Arc::clone(&self.core.master);
@@ -515,16 +545,20 @@ impl UmaBestApp {
                 let _ = tx.send(BgMsg::BatchProgress {
                     done: i,
                     total,
-                    msg: format!("Поиск {}/{}: {} ({})...", i + 1, total, rp.name, rp.category_name),
+                    msg: i18n::tf(
+                        "bg.batch_progress",
+                        &[&(i + 1).to_string(), &total.to_string(), &rp.name, &rp.category_name],
+                    ),
                 });
                 let (cands, _) = umamoe.search_rental_parents_for_runner(&master, rp, &api_key, &friend_ids);
                 if !cands.is_empty() {
                     updates.push((rp.slot_key.clone(), cands));
                 }
             }
+            let tot_s = total.to_string();
             let _ = tx.send(BgMsg::BatchFinished {
                 updates,
-                msg: format!("Подбор на uma.moe завершён ({}/{}).", total, total),
+                msg: i18n::tf("bg.batch_done", &[&tot_s, &tot_s]),
             });
         });
     }
@@ -534,7 +568,7 @@ impl UmaBestApp {
             return;
         }
         if self.core.config.uma_moe_api_key.trim().is_empty() {
-            self.show_toast("Укажите uma.moe API Key во вкладке Настройки!");
+            self.show_toast(i18n::t("toast.need_api_key"));
             return;
         }
         let friends_to_check: Vec<(i64, String)> = self
@@ -546,13 +580,13 @@ impl UmaBestApp {
             .map(|f| (f.viewer_id, f.name.clone()))
             .collect();
         if friends_to_check.is_empty() {
-            self.show_toast("Все друзья уже проверены на uma.moe.");
+            self.show_toast(i18n::t("toast.friends_all_checked"));
             return;
         }
         self.enrich_running = true;
         self.enrich_done = 0;
         self.enrich_total = friends_to_check.len();
-        self.enrich_msg = "Уточнение веток друзей на uma.moe...".to_string();
+        self.enrich_msg = i18n::t("bg.enrich_start");
 
         let umamoe = Arc::clone(&self.core.umamoe);
         let master = Arc::clone(&self.core.master);
@@ -567,7 +601,7 @@ impl UmaBestApp {
                 let _ = tx.send(BgMsg::EnrichProgress {
                     done: i,
                     total,
-                    msg: format!("Друзья {}/{}: {}...", i + 1, total, name),
+                    msg: i18n::tf("bg.enrich_progress", &[&(i + 1).to_string(), &total.to_string(), name]),
                 });
                 if let Some(cand) = umamoe.lookup_trainer_inheritance(&master, *vid, &api_key) {
                     updates.insert(*vid, cand);
@@ -576,7 +610,7 @@ impl UmaBestApp {
             }
             let _ = tx.send(BgMsg::EnrichFinished {
                 updates,
-                msg: format!("Ветки друзей обновлены: найдено на uma.moe {} из {}.", enriched, total),
+                msg: i18n::tf("bg.enrich_done", &[&enriched.to_string(), &total.to_string()]),
             });
         });
     }
@@ -623,29 +657,35 @@ impl eframe::App for UmaBestApp {
             )
             .show(ctx, |ui| {
                 // Row 1: Brand + Primary Actions
-                let hdr_sum = format!(
-                    "Персов: {} · Карт: {} · Ветеранов: {} · Друзей: {} · Дамп: {}",
-                    self.core.account.owned_cards.len(),
-                    self.core.account.owned_supports.len(),
-                    self.core.account.veterans.len(),
-                    self.core.account.following_friends.len(),
-                    self.core.account.last_dump_time
+                let hdr_sum = i18n::tf(
+                    "app.header_summary",
+                    &[
+                        &self.core.account.owned_cards.len().to_string(),
+                        &self.core.account.owned_supports.len().to_string(),
+                        &self.core.account.veterans.len().to_string(),
+                        &self.core.account.following_friends.len().to_string(),
+                        &self.core.account.last_dump_time,
+                    ],
                 );
                 let mut hdr_recalc = false;
                 let mut hdr_batch = false;
                 let mut hdr_dump = false;
+                let mut hdr_lang: Option<String> = None;
                 let batch_running = self.batch_running;
                 row_split_right(
                     ui,
                     40.0,
                     |ui| {
-                        if btn_secondary(ui, "Пересчитать").clicked() {
+                        if let Some(code) = render_lang_selector(ui, "top_lang_combo") {
+                            hdr_lang = Some(code);
+                        }
+                        if btn_secondary(ui, &i18n::t("app.btn.recalculate")).clicked() {
                             hdr_recalc = true;
                         }
-                        if btn_amber_enabled(ui, !batch_running, "Подобрать всех перентов (uma.moe)").clicked() {
+                        if btn_amber_enabled(ui, !batch_running, &i18n::t("app.btn.find_all_legacies")).clicked() {
                             hdr_batch = true;
                         }
-                        if btn_primary(ui, "Сделать дамп").clicked() {
+                        if btn_primary(ui, &i18n::t("app.btn.dump")).clicked() {
                             hdr_dump = true;
                         }
                     },
@@ -660,7 +700,7 @@ impl eframe::App for UmaBestApp {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("UmaBest").strong().size(17.0).color(Color32::WHITE));
-                                ui.label(RichText::new("Team Trials").strong().size(12.0).color(Color32::from_rgb(52, 211, 153)));
+                                ui.label(RichText::new(i18n::t("app.brand_subtitle")).strong().size(12.0).color(Color32::from_rgb(52, 211, 153)));
                             });
                             ui.add(
                                 egui::Label::new(
@@ -673,9 +713,12 @@ impl eframe::App for UmaBestApp {
                         });
                     },
                 );
+                if let Some(code) = hdr_lang {
+                    self.switch_language(ctx, &code);
+                }
                 if hdr_recalc {
                     self.core.reload_data(false);
-                    self.show_toast("Команда пересчитана!");
+                    self.show_toast(i18n::t("toast.recalculated"));
                 }
                 if hdr_batch {
                     self.start_batch_search();
@@ -691,31 +734,41 @@ impl eframe::App for UmaBestApp {
                 ui.horizontal_wrapped(|ui| {
                     status_pill(
                         ui,
-                        if self.core.master.is_loaded { "master.mdb: OK" } else { "master.mdb: Не найден" },
+                        &if self.core.master.is_loaded {
+                            i18n::t("app.status.master_ok")
+                        } else {
+                            i18n::t("app.status.master_missing")
+                        },
                         self.core.master.is_loaded,
                     );
                     status_pill(
                         ui,
                         &if self.core.account.is_loaded {
-                            format!(
-                                "umadump: {}/{}/{}",
-                                self.core.account.owned_cards.len(),
-                                self.core.account.owned_supports.len(),
-                                self.core.account.veterans.len()
+                            i18n::tf(
+                                "app.status.umadump_ok",
+                                &[
+                                    &self.core.account.owned_cards.len().to_string(),
+                                    &self.core.account.owned_supports.len().to_string(),
+                                    &self.core.account.veterans.len().to_string(),
+                                ],
                             )
                         } else {
-                            "umadump: нет данных".to_string()
+                            i18n::t("app.status.umadump_empty")
                         },
                         self.core.account.is_loaded,
                     );
                     let has_key = !self.core.config.uma_moe_api_key.trim().is_empty();
                     status_pill(
                         ui,
-                        if has_key { "uma.moe: Ключ задан" } else { "uma.moe: Без API-ключа" },
+                        &if has_key {
+                            i18n::t("app.status.umamoe_ok")
+                        } else {
+                            i18n::t("app.status.umamoe_missing")
+                        },
                         has_key,
                     );
                     if dump_running {
-                        status_pill(ui, "umadump: работает в фоне", true);
+                        status_pill(ui, &i18n::t("app.status.umadump_running"), true);
                     }
                 });
 
@@ -733,16 +786,16 @@ impl eframe::App for UmaBestApp {
 
                 // Row 3: Navigation Tabs
                 ui.horizontal_wrapped(|ui| {
-                    for (tab, label) in [
-                        (ActiveTab::Plan, "Оптимальная команда (План)"),
-                        (ActiveTab::Current, "Текущая команда (Ветераны)"),
-                        (ActiveTab::Friends, "Друзья (Аудит)"),
-                        (ActiveTab::Account, "Аккаунт"),
-                        (ActiveTab::Dump, "Дамп (umadump)"),
-                        (ActiveTab::Settings, "Настройки"),
+                    for (tab, label_key) in [
+                        (ActiveTab::Plan, "tab.plan"),
+                        (ActiveTab::Current, "tab.current"),
+                        (ActiveTab::Friends, "tab.friends"),
+                        (ActiveTab::Account, "tab.account"),
+                        (ActiveTab::Dump, "tab.dump"),
+                        (ActiveTab::Settings, "tab.settings"),
                     ] {
                         let selected = self.active_tab == tab;
-                        if tab_pill_btn(ui, label, selected).clicked() {
+                        if tab_pill_btn(ui, &i18n::t(label_key), selected).clicked() {
                             self.active_tab = tab;
                             if tab == ActiveTab::Dump {
                                 self.dump_status_cache = None;
@@ -831,7 +884,7 @@ impl UmaBestApp {
         ui.columns(3, |cols| {
             stat_card(
                 &mut cols[0],
-                "Ожидаемый потенциал команды",
+                &i18n::t("plan.kpi.expected_score"),
                 &fmt_num(self.core.plan.total_expected_tt_score),
                 Color32::from_rgb(245, 158, 11),
                 Some(&format!(
@@ -841,29 +894,29 @@ impl UmaBestApp {
             );
             stat_card(
                 &mut cols[1],
-                "Текущая команда (ветераны)",
+                &i18n::t("plan.kpi.current_team"),
                 &fmt_num(self.core.plan.current_team_tt_score),
                 Color32::WHITE,
-                Some(&format!("База: {}", fmt_num(self.core.plan.current_base_score))),
+                Some(&i18n::tf("plan.kpi.base_score", &[&fmt_num(self.core.plan.current_base_score)])),
             );
             stat_card(
                 &mut cols[2],
-                "Потенциал прироста",
+                &i18n::t("plan.kpi.gain_potential"),
                 &format!("{}{}", if gain >= 0.0 { "+" } else { "" }, fmt_num(gain)),
                 Color32::from_rgb(16, 185, 129),
-                Some(if self.core.account.is_loaded {
-                    "Относительно готовых ветеранов"
+                Some(&if self.core.account.is_loaded {
+                    i18n::t("plan.kpi.gain_vs_veterans")
                 } else {
-                    "Выполните дамп аккаунта для расчёта"
+                    i18n::t("plan.kpi.gain_need_dump")
                 }),
             );
         });
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            if btn_secondary(ui, "Мастер настройки").clicked() {
+            if btn_secondary(ui, &i18n::t("plan.btn.setup_wizard")).clicked() {
                 self.show_setup_wizard = true;
             }
-            if btn_secondary(ui, "Сбросить пины и исключения").clicked() {
+            if btn_secondary(ui, &i18n::t("plan.btn.reset_pins")).clicked() {
                 reset_overrides = true;
             }
         });
@@ -884,36 +937,38 @@ impl UmaBestApp {
             ui.add_space(12.0);
             let ds = self.current_dump_status();
             card_box(ui, |ui| {
-                ui.label(RichText::new("Добро пожаловать в UmaBest!").strong().size(18.0).color(Color32::WHITE));
+                ui.label(RichText::new(i18n::t("plan.welcome.title")).strong().size(18.0).color(Color32::WHITE));
                 ui.add_space(4.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new("Чтобы подобрать оптимальный состав для Team Trials, нужно один раз подключить утилиту umadump.exe и снять дамп данных с запущенной игры:")
+                        RichText::new(i18n::t("plan.welcome.desc"))
                             .size(13.0)
                             .color(Color32::from_rgb(180, 194, 208)),
                     )
                     .wrap(),
                 );
                 ui.add_space(10.0);
+                let step1_state = if ds.exe_found {
+                    i18n::t("plan.welcome.dumper_ok")
+                } else {
+                    i18n::t("plan.welcome.dumper_missing")
+                };
                 ui.label(
-                    RichText::new(format!(
-                        "1. umadump.exe: {}",
-                        if ds.exe_found { "✓ установлен" } else { "не найден — скачайте с GitHub и перетащите в мастере" }
-                    ))
-                    .size(12.5)
-                    .color(if ds.exe_found { Color32::from_rgb(110, 231, 183) } else { Color32::from_rgb(252, 211, 77) }),
+                    RichText::new(i18n::tf("plan.welcome.step1", &[&step1_state]))
+                        .size(12.5)
+                        .color(if ds.exe_found { Color32::from_rgb(110, 231, 183) } else { Color32::from_rgb(252, 211, 77) }),
                 );
                 ui.label(
-                    RichText::new("2. Запустите UmamusumePrettyDerby.exe, войдите в главное меню и нажмите «Сделать дамп».")
+                    RichText::new(i18n::t("plan.welcome.step2"))
                         .size(12.5)
                         .color(Color32::from_rgb(180, 194, 208)),
                 );
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
-                    if btn_primary(ui, "Открыть мастер настройки").clicked() {
+                    if btn_primary(ui, &i18n::t("plan.welcome.open_wizard")).clicked() {
                         self.show_setup_wizard = true;
                     }
-                    if btn_amber_enabled(ui, ds.exe_found && !ds.is_running, "Сделать дамп сейчас").clicked() {
+                    if btn_amber_enabled(ui, ds.exe_found && !ds.is_running, &i18n::t("plan.welcome.run_dump_now")).clicked() {
                         self.active_tab = ActiveTab::Dump;
                         self.trigger_dump("once");
                     }
@@ -929,7 +984,7 @@ impl UmaBestApp {
                     24.0,
                     |ui| {
                         ui.label(
-                            RichText::new(format!("Сумма категории: {}", fmt_num(cat.total_category_score)))
+                            RichText::new(i18n::tf("plan.cat_sum", &[&fmt_num(cat.total_category_score)]))
                                 .strong()
                                 .color(Color32::from_rgb(245, 158, 11)),
                         );
@@ -968,7 +1023,7 @@ impl UmaBestApp {
                                         ui.add(egui::Label::new(RichText::new(&run.name).strong().size(13.5).color(Color32::WHITE)).wrap());
                                         ui.horizontal_wrapped(|ui| {
                                             if run.is_ace {
-                                                color_pill(ui, "ACE +10%", Color32::from_rgb(70, 48, 18), Color32::from_rgb(251, 191, 36));
+                                                color_pill(ui, &i18n::t("plan.runner.ace"), Color32::from_rgb(70, 48, 18), Color32::from_rgb(251, 191, 36));
                                             }
                                             render_scenario_badge(ui, run.scenario_id, &run.scenario_short_name);
                                             color_pill(ui, &run.style_name, Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
@@ -993,9 +1048,15 @@ impl UmaBestApp {
                                     |ui| {
                                         ui.add(
                                             egui::Label::new(
-                                                RichText::new(format!(
-                                                    "Апт: {}/{}/{} · ★{} · Пот.{}",
-                                                    run.surface_apt, run.distance_apt, run.style_apt, run.rarity, run.talent_level
+                                                RichText::new(i18n::tf(
+                                                    "plan.runner.apt_line",
+                                                    &[
+                                                        &run.surface_apt,
+                                                        &run.distance_apt,
+                                                        &run.style_apt,
+                                                        &run.rarity.to_string(),
+                                                        &run.talent_level.to_string(),
+                                                    ],
                                                 ))
                                                 .size(11.5)
                                                 .color(Color32::from_rgb(140, 159, 179)),
@@ -1005,7 +1066,12 @@ impl UmaBestApp {
                                     },
                                 );
                                 ui.add_space(4.0);
-                                ui.add(egui::Label::new(RichText::new(format!("Дека: {}", run.deck.deck_pattern)).size(12.0)).wrap());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(i18n::tf("plan.runner.deck_line", &[&run.deck.deck_pattern])).size(12.0),
+                                    )
+                                    .wrap(),
+                                );
                                 let borrow_str = run
                                     .deck
                                     .borrow_card
@@ -1015,7 +1081,7 @@ impl UmaBestApp {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new(format!("Borrow: {}", borrow_str)).size(11.5).color(Color32::from_rgb(180, 194, 208)));
                                     if run.deck.borrow_card.as_ref().is_some_and(|b| b.borrow_in_friends) {
-                                        color_pill(ui, "В друзьях", Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                        color_pill(ui, &i18n::t("plan.runner.in_friends"), Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
                                     }
                                 });
 
@@ -1024,7 +1090,7 @@ impl UmaBestApp {
                                     .parent_1
                                     .as_ref()
                                     .map(|p| format!("{} (Aff {})", p.name, p.affinity_to_trainee))
-                                    .unwrap_or_else(|| "Нет ветерана".to_string());
+                                    .unwrap_or_else(|| i18n::t("plan.runner.no_veteran"));
                                 let p2_txt = if let Some(sel) = &run.parents.selected_rental_parent_2 {
                                     format!(
                                         "{} ({} {}, ID: {}){}",
@@ -1032,12 +1098,19 @@ impl UmaBestApp {
                                         sel.affinity_symbol,
                                         sel.combined_affinity,
                                         sel.account_id,
-                                        if sel.is_following_friend { " [В друзьях]" } else { "" }
+                                        if sel.is_following_friend {
+                                            i18n::t("plan.runner.in_friends_suffix")
+                                        } else {
+                                            String::new()
+                                        }
                                     )
                                 } else {
-                                    format!(
-                                        "Нужен: {} {}★",
-                                        run.parents.ideal_parent_2.needed_pink_name, run.parents.ideal_parent_2.needed_pink_stars
+                                    i18n::tf(
+                                        "plan.runner.need_blue",
+                                        &[
+                                            &run.parents.ideal_parent_2.needed_pink_name,
+                                            &run.parents.ideal_parent_2.needed_pink_stars.to_string(),
+                                        ],
                                     )
                                 };
                                 ui.add(egui::Label::new(RichText::new(format!("P1: {}", p1_txt)).size(11.5).color(Color32::from_rgb(140, 159, 179))).wrap());
@@ -1045,13 +1118,18 @@ impl UmaBestApp {
 
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    if btn_primary(ui, "Билд и перенты").clicked() {
+                                    if btn_primary(ui, &i18n::t("plan.runner.btn_build")).clicked() {
                                         open_slot = Some(run.slot_key.clone());
                                     }
-                                    if btn_secondary(ui, if run.is_pinned { "Открепить" } else { "Закрепить" }).clicked() {
+                                    let pin_lbl = if run.is_pinned {
+                                        i18n::t("plan.runner.btn_unpin")
+                                    } else {
+                                        i18n::t("plan.runner.btn_pin")
+                                    };
+                                    if btn_secondary(ui, &pin_lbl).clicked() {
                                         pin_action = Some((run.slot_key.clone(), run.card_id, run.is_pinned));
                                     }
-                                    if btn_danger(ui, "✕").on_hover_text("Исключить персонажа из подбора").clicked() {
+                                    if btn_danger(ui, "✕").on_hover_text(i18n::t("plan.runner.exclude_tip")).clicked() {
                                         exclude_chara = Some(run.chara_id);
                                     }
                                 });
@@ -1069,7 +1147,7 @@ impl UmaBestApp {
             self.core.config.selected_rental_parent2.clear();
             self.core.save_config();
             self.core.recalculate_plan();
-            self.show_toast("Пины и исключения сброшены");
+            self.show_toast(i18n::t("toast.pins_reset"));
         } else if let Some((sk, cid, was_pinned)) = pin_action {
             if was_pinned {
                 self.core.config.pinned_slots.remove(&sk);
@@ -1163,7 +1241,7 @@ impl UmaBestApp {
                     ui,
                     30.0,
                     |ui| {
-                        if btn_secondary(ui, "✕ Закрыть").clicked() {
+                        if btn_secondary(ui, &i18n::t("modal.close")).clicked() {
                             close_modal = true;
                         }
                     },
@@ -1226,25 +1304,23 @@ impl UmaBestApp {
                                                 color_pill(ui, &run.style_name, Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
                                                 color_pill(
                                                     ui,
-                                                    &format!("★{} · Пот. Lv{}", run.rarity, run.talent_level),
+                                                    &format!("★{} · Pot. Lv{}", run.rarity, run.talent_level),
                                                     Color32::from_rgb(30, 41, 52),
                                                     Color32::WHITE,
                                                 );
                                             });
                                             ui.add_space(4.0);
+                                            let g_txt = if run.growth_summary.is_empty() { "—" } else { &run.growth_summary };
                                             ui.add(
                                                 egui::Label::new(
-                                                    RichText::new(format!(
-                                                        "Рост: {}",
-                                                        if run.growth_summary.is_empty() { "—" } else { &run.growth_summary }
-                                                    ))
-                                                    .size(11.5)
-                                                    .color(Color32::from_rgb(140, 159, 179)),
+                                                    RichText::new(i18n::tf("modal.growth", &[g_txt]))
+                                                        .size(11.5)
+                                                        .color(Color32::from_rgb(140, 159, 179)),
                                                 )
                                                 .wrap(),
                                             );
                                             ui.label(
-                                                RichText::new(format!("TT счёт: {}", fmt_num(run.expected_tt_score)))
+                                                RichText::new(i18n::tf("modal.tt_score", &[&fmt_num(run.expected_tt_score)]))
                                                     .strong()
                                                     .size(14.5)
                                                     .color(Color32::from_rgb(251, 191, 36)),
@@ -1268,17 +1344,17 @@ impl UmaBestApp {
                                         _ => "Mile",
                                     };
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new("Поверхность:").size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                                        ui.label(RichText::new(i18n::t("modal.label.surface")).size(12.0).color(Color32::from_rgb(140, 159, 179)));
                                         apt_chip(ui, "Turf", ap.get("Turf").map(|s| s.as_str()).unwrap_or(&run.surface_apt), active_surf == "Turf");
                                         apt_chip(ui, "Dirt", ap.get("Dirt").map(|s| s.as_str()).unwrap_or(&run.surface_apt), active_surf == "Dirt");
                                         ui.add_space(6.0);
-                                        ui.label(RichText::new("Дистанция:").size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                                        ui.label(RichText::new(i18n::t("modal.label.distance")).size(12.0).color(Color32::from_rgb(140, 159, 179)));
                                         for d in ["Short", "Mile", "Medium", "Long"] {
                                             let lbl = if d == "Medium" { "Med" } else { d };
                                             apt_chip(ui, lbl, ap.get(d).map(|s| s.as_str()).unwrap_or("?"), active_dist == d);
                                         }
                                         ui.add_space(6.0);
-                                        ui.label(RichText::new("Стиль:").size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                                        ui.label(RichText::new(i18n::t("modal.label.style")).size(12.0).color(Color32::from_rgb(140, 159, 179)));
                                         for st in ["Front", "Pace", "Late", "End"] {
                                             apt_chip(ui, st, ap.get(st).map(|s| s.as_str()).unwrap_or("?"), run.style_name == st);
                                         }
@@ -1306,22 +1382,22 @@ impl UmaBestApp {
                                     ui.add_space(8.0);
                                     let bd = &run.score_breakdown;
                                     ui.columns(6, |cols| {
-                                        bd_cell(&mut cols[0], "Финиш", &fmt_num(bd.placement_pts), false);
-                                        bd_cell(&mut cols[1], &format!("Скиллы (~{})", bd.expected_skill_procs), &fmt_num(bd.skill_activation_pts), false);
-                                        bd_cell(&mut cols[2], "Позиционир.", &fmt_num(bd.good_positioning_pts), false);
-                                        bd_cell(&mut cols[3], "Старт/Время", &fmt_num(bd.start_and_time_pts), false);
-                                        bd_cell(&mut cols[4], "Wit / ACE", &format!("{}% / +{}", bd.projected_wit_proc_pct, fmt_num(bd.ace_bonus_pts)), false);
-                                        bd_cell(&mut cols[5], &format!("Итого (×{})", self.core.plan.team_score_multiplier), &fmt_num(bd.multiplied_total_pts), true);
+                                        bd_cell(&mut cols[0], &i18n::t("modal.bd.finish"), &fmt_num(bd.placement_pts), false);
+                                        bd_cell(&mut cols[1], &i18n::tf("modal.bd.skills", &[&bd.expected_skill_procs.to_string()]), &fmt_num(bd.skill_activation_pts), false);
+                                        bd_cell(&mut cols[2], &i18n::t("modal.bd.positioning"), &fmt_num(bd.good_positioning_pts), false);
+                                        bd_cell(&mut cols[3], &i18n::t("modal.bd.start_time"), &fmt_num(bd.start_and_time_pts), false);
+                                        bd_cell(&mut cols[4], &i18n::t("modal.bd.wit_ace"), &format!("{}% / +{}", bd.projected_wit_proc_pct, fmt_num(bd.ace_bonus_pts)), false);
+                                        bd_cell(&mut cols[5], &i18n::tf("modal.bd.total", &[&self.core.plan.team_score_multiplier.to_string()]), &fmt_num(bd.multiplied_total_pts), true);
                                     });
 
                                     ui.add_space(8.0);
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new("Уникальный скилл:").strong());
+                                        ui.label(RichText::new(i18n::t("modal.unique_skill")).strong());
                                         if let Some(rect) = render_skill_chip_btn(ui, ctx, &mut self.img_cache, run.unique_skill_icon_id, &run.unique_skill_name) {
                                             clicked_skill = Some((run.unique_skill_id, rect));
                                         }
                                         ui.label(
-                                            RichText::new(format!("(надёжность в TT ~{}%)", run.unique_reliability))
+                                            RichText::new(i18n::tf("modal.unique_reliability", &[&run.unique_reliability.to_string()]))
                                                 .size(12.0)
                                                 .color(Color32::from_rgb(140, 159, 179)),
                                         );
@@ -1338,7 +1414,7 @@ impl UmaBestApp {
                                     }
                                     if !run.awakening_unlock_items.is_empty() {
                                         ui.horizontal_wrapped(|ui| {
-                                            ui.label(RichText::new("★ Потенциал откроет:").size(12.0).color(Color32::from_rgb(252, 211, 77)));
+                                            ui.label(RichText::new(i18n::t("modal.awakening_unlocks")).size(12.0).color(Color32::from_rgb(252, 211, 77)));
                                             for aw in &run.awakening_unlock_items {
                                                 let lbl = format!("{} ({})", aw.name, aw.source);
                                                 if let Some(rect) = render_skill_chip_btn(ui, ctx, &mut self.img_cache, aw.icon_id, &lbl) {
@@ -1370,7 +1446,7 @@ impl UmaBestApp {
                                 |ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new(format!("5 своих + 1 Borrow MLB Lv50 · Рейтинг деки: {}", run.deck.deck_score))
+                                            RichText::new(i18n::tf("modal.deck.summary_line", &[&run.deck.deck_score.to_string()]))
                                                 .size(12.0)
                                                 .color(Color32::from_rgb(140, 159, 179)),
                                         )
@@ -1378,7 +1454,7 @@ impl UmaBestApp {
                                     );
                                 },
                                 |ui| {
-                                    ui.label(RichText::new(format!("Колода поддержки ({})", run.deck.deck_pattern)).strong().size(15.5));
+                                    ui.label(RichText::new(i18n::tf("modal.deck.title", &[&run.deck.deck_pattern])).strong().size(15.5));
                                     render_scenario_badge(ui, run.deck.scenario_id, &run.deck.scenario_short_name);
                                 },
                             );
@@ -1444,7 +1520,7 @@ impl UmaBestApp {
                                                                 if dc.is_borrow {
                                                                     color_pill(ui, "BORROW", Color32::from_rgb(70, 48, 18), Color32::from_rgb(252, 211, 77));
                                                                 } else {
-                                                                    color_pill(ui, "Своя", Color32::from_rgb(30, 41, 52), Color32::WHITE);
+                                                                    color_pill(ui, &i18n::t("modal.deck.own_badge"), Color32::from_rgb(30, 41, 52), Color32::WHITE);
                                                                 }
                                                             });
                                                             let pips: String = (0..4).map(|k| if k < dc.limit_break { '♦' } else { '◇' }).collect();
@@ -1469,16 +1545,16 @@ impl UmaBestApp {
                                                 });
                                                 ui.add_space(4.0);
                                                 ui.columns(4, |mc| {
-                                                    dm_cell(&mut mc[0], "Friend", &format!("+{}%", dc.friendship_bonus));
-                                                    dm_cell(&mut mc[1], "TrainEff", &format!("+{}%", dc.training_eff));
-                                                    dm_cell(&mut mc[2], "Spec", &format!("{}", dc.specialty_priority));
-                                                    dm_cell(&mut mc[3], "Race/SP", &format!("{}%/+{}", dc.race_bonus, dc.skill_point_bonus));
+                                                    dm_cell(&mut mc[0], &i18n::t("modal.deck.cell_friend"), &format!("+{}%", dc.friendship_bonus));
+                                                    dm_cell(&mut mc[1], &i18n::t("modal.deck.cell_train_eff"), &format!("+{}%", dc.training_eff));
+                                                    dm_cell(&mut mc[2], &i18n::t("modal.deck.cell_spec"), &format!("{}", dc.specialty_priority));
+                                                    dm_cell(&mut mc[3], &i18n::t("modal.deck.cell_race_sp"), &format!("{}%/+{}", dc.race_bonus, dc.skill_point_bonus));
                                                 });
                                                 ui.columns(4, |mc| {
-                                                    dm_cell(&mut mc[0], "Mood", &format!("+{}%", dc.mood_effect));
-                                                    dm_cell(&mut mc[1], "HintLv", &format!("+{}", dc.hint_levels));
-                                                    dm_cell(&mut mc[2], "Статы", &dc.stat_bonus_text);
-                                                    dm_cell(&mut mc[3], "Score", &format!("{}", dc.score));
+                                                    dm_cell(&mut mc[0], &i18n::t("modal.deck.cell_mood"), &format!("+{}%", dc.mood_effect));
+                                                    dm_cell(&mut mc[1], &i18n::t("modal.deck.cell_hint_lv"), &format!("+{}", dc.hint_levels));
+                                                    dm_cell(&mut mc[2], &i18n::t("modal.deck.cell_stats"), &dc.stat_bonus_text);
+                                                    dm_cell(&mut mc[3], &i18n::t("modal.deck.cell_score"), &format!("{}", dc.score));
                                                 });
                                                 if !dc.key_skill_tiers.is_empty() {
                                                     ui.add_space(4.0);
@@ -1499,7 +1575,7 @@ impl UmaBestApp {
                                                     if !dc.borrow_friends.is_empty() {
                                                         ui.add(
                                                             egui::Label::new(
-                                                                RichText::new(format!("✓ Уже есть у друзей: {}", dc.borrow_friends.join("; ")))
+                                                                RichText::new(i18n::tf("modal.deck.borrow_friends", &[&dc.borrow_friends.join("; ")]))
                                                                     .size(11.5)
                                                                     .color(Color32::from_rgb(110, 231, 183)),
                                                             )
@@ -1508,14 +1584,14 @@ impl UmaBestApp {
                                                     }
                                                     ui.add_space(4.0);
                                                     let b_lbl = if self.borrow_searching && self.borrow_search_sc_id == dc.support_card_id {
-                                                        "Поиск донора на uma.moe..."
+                                                        i18n::t("modal.deck.borrow_searching")
                                                     } else {
-                                                        "Найти донора MLB на uma.moe"
+                                                        i18n::t("modal.deck.borrow_find")
                                                     };
                                                     if btn_amber_enabled(
                                                         ui,
                                                         !(self.borrow_searching && self.borrow_search_sc_id == dc.support_card_id),
-                                                        b_lbl,
+                                                        &b_lbl,
                                                     )
                                                     .clicked()
                                                     {
@@ -1533,7 +1609,7 @@ impl UmaBestApp {
                                                         for h in self.borrow_holders.iter().take(8) {
                                                             ui.horizontal_wrapped(|ui| {
                                                                 if h.is_friend {
-                                                                    color_pill(ui, "Друг", Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                                                    color_pill(ui, &i18n::t("modal.deck.friend_badge"), Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
                                                                 }
                                                                 let fol = if h.follower_num >= 0 { format!(" · Fol:{}", h.follower_num) } else { String::new() };
                                                                 ui.label(RichText::new(format!("{} · LB{}{}", h.trainer_name, h.limit_break, fol)).size(11.5));
@@ -1552,7 +1628,7 @@ impl UmaBestApp {
 
                             if !run.scenario_comparisons.is_empty() {
                                 ui.add_space(8.0);
-                                ui.label(RichText::new("Сравнение сценариев для этого билда").strong().size(13.0));
+                                ui.label(RichText::new(i18n::t("modal.scen.title")).strong().size(13.0));
                                 egui::ScrollArea::horizontal()
                                     .id_salt("scen_cmp_scroll")
                                     .max_width((content_w - 28.0).max(300.0))
@@ -1563,7 +1639,15 @@ impl UmaBestApp {
                                         .spacing([14.0, 4.0])
                                         .show(ui, |ui| {
                                             let vs_hdr = format!("vs {}", self.core.plan.latest_scenario_name);
-                                            for hdr in ["Сценарий", "Колода", "Borrow", "Статы (Spd/Sta/Pow/Gut/Wit)", "Скиллы", "TT-счёт", vs_hdr.as_str()] {
+                                            for hdr in [
+                                                i18n::t("modal.scen.col.scenario"),
+                                                i18n::t("modal.scen.col.deck"),
+                                                i18n::t("modal.scen.col.borrow"),
+                                                i18n::t("modal.scen.col.stats"),
+                                                i18n::t("modal.scen.col.skills"),
+                                                i18n::t("modal.scen.col.score"),
+                                                vs_hdr,
+                                            ] {
                                                 ui.label(RichText::new(hdr).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
                                             }
                                             ui.end_row();
@@ -1571,7 +1655,7 @@ impl UmaBestApp {
                                                 ui.horizontal(|ui| {
                                                     render_scenario_badge(ui, sc.scenario_id, &sc.short_name);
                                                     if sc.is_recommended {
-                                                        color_pill(ui, "Выбран", Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                                        color_pill(ui, &i18n::t("modal.scen.selected"), Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
                                                     }
                                                 });
                                                 ui.label(RichText::new(&sc.deck_pattern).size(12.0));
@@ -1586,7 +1670,7 @@ impl UmaBestApp {
                                                 ui.label(RichText::new(format!("~{}", sc.skill_budget_count)).size(12.0));
                                                 ui.label(RichText::new(fmt_num(sc.expected_tt_score)).strong().size(12.0));
                                                 if sc.is_latest {
-                                                    ui.label(RichText::new("базовый").size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                                                    ui.label(RichText::new(i18n::t("modal.scen.baseline")).size(12.0).color(Color32::from_rgb(140, 159, 179)));
                                                 } else {
                                                     let d = sc.diff_vs_latest.round() as i32;
                                                     let col = if d > 0 { Color32::from_rgb(110, 231, 183) } else { Color32::from_rgb(252, 165, 165) };
@@ -1601,21 +1685,15 @@ impl UmaBestApp {
 
                         ui.add_space(10.0);
 
-                        // 3. RECOMMENDED SKILLS IN GAME COLORS + CLICK-TO-EXPAND DRAWER
+                        // 3. RECOMMENDED SKILLS IN GAME COLORS
                         if !run.recommended_skills.is_empty() {
                             card_box(ui, |ui| {
-                                ui.label(RichText::new("Рекомендуемые скиллы для Team Trials").strong().size(15.5));
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new("Нажмите на скилл, чтобы раскрыть подробное и игровое описание")
-                                            .size(11.5)
-                                            .color(Color32::from_rgb(140, 159, 179)),
-                                    );
-                                    color_pill(ui, "Радужные: ульты", Color32::from_rgb(212, 240, 232), Color32::from_rgb(15, 23, 42));
-                                    color_pill(ui, "Розовые: эволюции", Color32::from_rgb(251, 207, 232), Color32::from_rgb(80, 7, 36));
-                                    color_pill(ui, "Золотые: Gold", Color32::from_rgb(253, 224, 71), Color32::from_rgb(69, 26, 3));
-                                    color_pill(ui, "Белые: White", Color32::from_rgb(226, 232, 240), Color32::from_rgb(15, 23, 42));
-                                });
+                                ui.label(RichText::new(i18n::t("modal.skills.title")).strong().size(15.5));
+                                ui.label(
+                                    RichText::new(i18n::t("modal.skills.hint"))
+                                        .size(11.5)
+                                        .color(Color32::from_rgb(140, 159, 179)),
+                                );
                                 ui.add_space(8.0);
 
                                 let skill_cols = if content_w >= 1000.0 {
@@ -1646,16 +1724,17 @@ impl UmaBestApp {
                             // Local Parent 1
                             card_box(&mut cols[0], |ui| {
                                 let col_w = ui.available_width();
-                                ui.label(RichText::new("Локальный Перент 1 (ваш ветеран)").strong().size(15.0));
+                                ui.label(RichText::new(i18n::t("modal.legacy.p1_title")).strong().size(15.0));
                                 ui.add_space(6.0);
                                 if !run.parents.top_local_parent_1.is_empty() {
                                     let cur_id = run.parents.parent_1.as_ref().map(|p| p.trained_chara_id).unwrap_or(0);
+                                    let sel_ph = i18n::t("modal.legacy.select_placeholder");
                                     let cur_label = run
                                         .parents
                                         .parent_1
                                         .as_ref()
                                         .map(|p| p.summary.as_str())
-                                        .unwrap_or("Выбрать...");
+                                        .unwrap_or(&sel_ph);
                                     egui::ComboBox::from_id_salt("combo_local_p1")
                                         .selected_text(cur_label)
                                         .truncate()
@@ -1684,7 +1763,7 @@ impl UmaBestApp {
                                 } else {
                                     ui.add(
                                         egui::Label::new(
-                                            RichText::new("Подходящих ветеранов нет (проверьте trained_chara_data.json).")
+                                            RichText::new(i18n::t("modal.legacy.no_veterans"))
                                                 .color(Color32::from_rgb(140, 159, 179)),
                                         )
                                         .wrap(),
@@ -1699,29 +1778,31 @@ impl UmaBestApp {
                                     ui,
                                     26.0,
                                     |ui| {
-                                        let btn_lbl = if slot_searching { "Поиск..." } else { "Подобрать на uma.moe" };
-                                        if btn_amber_enabled(ui, !slot_searching, btn_lbl).clicked() {
+                                        let btn_lbl = if slot_searching {
+                                            i18n::t("modal.legacy.searching")
+                                        } else {
+                                            i18n::t("modal.legacy.find_umamoe")
+                                        };
+                                        if btn_amber_enabled(ui, !slot_searching, &btn_lbl).clicked() {
                                             do_search_slot = true;
                                         }
                                     },
                                     |ui| {
-                                        ui.add(egui::Label::new(RichText::new("Перент 2 с uma.moe (Rental)").strong().size(15.0)).truncate());
+                                        ui.add(egui::Label::new(RichText::new(i18n::t("modal.legacy.p2_title")).strong().size(15.0)).truncate());
                                     },
                                 );
                                 let bp = &run.parents.ideal_parent_2;
                                 ui.add(egui::Label::new(RichText::new(&bp.note).size(12.0).color(Color32::from_rgb(140, 159, 179))).wrap());
+                                let aff_suffix = if bp.recommended_parent_chars.is_empty() {
+                                    String::new()
+                                } else {
+                                    let top_list = bp.recommended_parent_chars.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+                                    i18n::tf("modal.legacy.top_affinity", &[&top_list])
+                                };
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(format!(
-                                            "Синие: {}{}",
-                                            bp.needed_blue_priority,
-                                            if bp.recommended_parent_chars.is_empty() {
-                                                String::new()
-                                            } else {
-                                                format!(" · Топ Affinity: {}", bp.recommended_parent_chars.iter().take(3).cloned().collect::<Vec<_>>().join(", "))
-                                            }
-                                        ))
-                                        .size(12.0),
+                                        RichText::new(i18n::tf("modal.legacy.sparks_prefix", &[&bp.needed_blue_priority, &aff_suffix]))
+                                            .size(12.0),
                                     )
                                     .wrap(),
                                 );
@@ -1736,12 +1817,12 @@ impl UmaBestApp {
                                             ui,
                                             24.0,
                                             |ui| {
-                                                if btn_copy_chip(ui, "Копировать UQL").clicked() {
+                                                if btn_copy_chip(ui, &i18n::t("modal.legacy.copy_uql")).clicked() {
                                                     copy_req = Some((bp.uql_query.clone(), "UQL"));
                                                 }
                                             },
                                             |ui| {
-                                                ui.label(RichText::new("UQL для uma.moe").size(10.5).color(Color32::from_rgb(140, 159, 179)));
+                                                ui.label(RichText::new(i18n::t("modal.legacy.uql_label")).size(10.5).color(Color32::from_rgb(140, 159, 179)));
                                             },
                                         );
                                         ui.add(
@@ -1793,7 +1874,7 @@ impl UmaBestApp {
                                                     ui.label(RichText::new(&c.main_name).strong());
                                                     ui.label(RichText::new(format!("({})", c.trainer_name)).color(Color32::from_rgb(140, 159, 179)));
                                                     if c.is_following_friend {
-                                                        color_pill(ui, "✓ В друзьях", Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                                        color_pill(ui, &i18n::t("modal.legacy.friend_badge"), Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
                                                     }
                                                     color_pill(
                                                         ui,
@@ -1805,9 +1886,9 @@ impl UmaBestApp {
                                                         copy_req = Some((c.account_id.clone(), "Trainer ID"));
                                                     }
                                                     let sel_clicked = if is_sel {
-                                                        btn_primary(ui, "✓ Выбран").clicked()
+                                                        btn_primary(ui, &i18n::t("modal.legacy.selected_btn")).clicked()
                                                     } else {
-                                                        btn_secondary(ui, "Выбрать").clicked()
+                                                        btn_secondary(ui, &i18n::t("modal.legacy.select_btn")).clicked()
                                                     };
                                                     if sel_clicked {
                                                         p2_select = Some(c.candidate_key.clone());
@@ -1829,18 +1910,21 @@ impl UmaBestApp {
                                                 });
                                                 let fol = if c.follower_num >= 0 { c.follower_num.to_string() } else { "?".to_string() };
                                                 ui.label(
-                                                    RichText::new(format!("G1 Wins: {} · White sparks: {} · Followers: {}", c.win_count, c.white_count, fol))
-                                                        .size(11.0)
-                                                        .color(Color32::from_rgb(140, 159, 179)),
+                                                    RichText::new(i18n::tf(
+                                                        "modal.legacy.g1_line",
+                                                        &[&c.win_count.to_string(), &c.white_count.to_string(), &fol],
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(140, 159, 179)),
                                                 );
                                             });
                                     }
                                     if cands.len() > 1 {
                                         ui.add_space(6.0);
                                         let lbl = if self.rental_expanded {
-                                            "▲ Свернуть до лучшего".to_string()
+                                            i18n::t("modal.legacy.collapse")
                                         } else {
-                                            format!("▼ Показать всех кандидатов (ещё {})", cands.len() - 1)
+                                            i18n::tf("modal.legacy.expand", &[&(cands.len() - 1).to_string()])
                                         };
                                         if btn_secondary(ui, &lbl).clicked() {
                                             self.rental_expanded = !self.rental_expanded;
@@ -1937,9 +2021,10 @@ impl UmaBestApp {
                                                     .wrap(),
                                                 );
                                                 ui.horizontal_wrapped(|ui| {
+                                                    let t_lbl = tier_label(&sk.color_tier);
                                                     color_pill(
                                                         ui,
-                                                        tier_label_ru(&sk.color_tier),
+                                                        &t_lbl,
                                                         Color32::from_rgb(30, 41, 52),
                                                         Color32::WHITE,
                                                     );
@@ -1958,7 +2043,7 @@ impl UmaBestApp {
                                                     if sk.is_locked {
                                                         color_pill(
                                                             ui,
-                                                            "Нужно поднять Potential",
+                                                            &i18n::t("modal.skills.need_potential"),
                                                             Color32::from_rgb(70, 48, 18),
                                                             Color32::from_rgb(252, 211, 77),
                                                         );
@@ -1977,7 +2062,7 @@ impl UmaBestApp {
                                         .show(ui, |ui| {
                                             ui.set_width((inner_pop_w - 16.0).max(200.0));
                                             ui.label(
-                                                RichText::new("НОРМАЛЬНОЕ ОПИСАНИЕ (МЕХАНИКА)")
+                                                RichText::new(i18n::t("modal.skills.mechanics_header"))
                                                     .strong()
                                                     .size(10.5)
                                                     .color(Color32::from_rgb(110, 231, 183)),
@@ -1986,7 +2071,7 @@ impl UmaBestApp {
                                             if !sk.effects_text.is_empty() {
                                                 ui.add(
                                                     egui::Label::new(
-                                                        RichText::new(format!("Эффект: {}", sk.effects_text)).size(12.0),
+                                                        RichText::new(i18n::tf("modal.skills.effect", &[&sk.effects_text])).size(12.0),
                                                     )
                                                     .wrap(),
                                                 );
@@ -1994,7 +2079,7 @@ impl UmaBestApp {
                                             if !sk.conditions_text.is_empty() {
                                                 ui.add(
                                                     egui::Label::new(
-                                                        RichText::new(format!("Условия: {}", sk.conditions_text)).size(12.0),
+                                                        RichText::new(i18n::tf("modal.skills.conditions", &[&sk.conditions_text])).size(12.0),
                                                     )
                                                     .wrap(),
                                                 );
@@ -2002,7 +2087,7 @@ impl UmaBestApp {
                                             if !sk.human_description.is_empty() {
                                                 ui.add(
                                                     egui::Label::new(
-                                                        RichText::new(format!("Суть: {}", sk.human_description)).size(12.0),
+                                                        RichText::new(i18n::tf("modal.skills.summary", &[&sk.human_description])).size(12.0),
                                                     )
                                                     .wrap(),
                                                 );
@@ -2018,7 +2103,7 @@ impl UmaBestApp {
                                         .show(ui, |ui| {
                                             ui.set_width((inner_pop_w - 16.0).max(200.0));
                                             ui.label(
-                                                RichText::new("ОПИСАНИЕ ИЗ ИГРЫ")
+                                                RichText::new(i18n::t("modal.skills.ingame_header"))
                                                     .strong()
                                                     .size(10.5)
                                                     .color(Color32::from_rgb(140, 159, 179)),
@@ -2027,9 +2112,9 @@ impl UmaBestApp {
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(if sk.description.is_empty() {
-                                                        "Нет описания в master.mdb"
+                                                        i18n::t("modal.skills.no_desc")
                                                     } else {
-                                                        &sk.description
+                                                        sk.description.clone()
                                                     })
                                                     .size(12.0),
                                                 )
@@ -2039,17 +2124,17 @@ impl UmaBestApp {
 
                                     ui.add_space(6.0);
                                     let wit_txt = if sk.no_wit_check {
-                                        "100% (без Wit)".to_string()
+                                        i18n::t("modal.skills.wit_no_check")
                                     } else {
                                         format!("{}%", sk.wit_pct)
                                     };
                                     ui.columns(4, |cols| {
-                                        bd_cell(&mut cols[0], "База", &sk.base_trigger_pts.to_string(), false);
-                                        bd_cell(&mut cols[1], "Условие", &format!("{}%", sk.condition_pct), false);
-                                        bd_cell(&mut cols[2], "Wit", &wit_txt, false);
+                                        bd_cell(&mut cols[0], &i18n::t("modal.skills.col_base"), &sk.base_trigger_pts.to_string(), false);
+                                        bd_cell(&mut cols[1], &i18n::t("modal.skills.col_cond"), &format!("{}%", sk.condition_pct), false);
+                                        bd_cell(&mut cols[2], &i18n::t("modal.skills.col_wit"), &wit_txt, false);
                                         bd_cell(
                                             &mut cols[3],
-                                            "Прок / TT",
+                                            &i18n::t("modal.skills.col_proc"),
                                             &format!("{}% · ~{}", sk.reliability_pct, sk.expected_tt_score),
                                             true,
                                         );
@@ -2125,9 +2210,9 @@ impl UmaBestApp {
     }
 
     fn render_current_tab(&self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Лучший состав из готовых ветеранов (trained_chara_data.json)").strong().size(16.0));
+        ui.label(RichText::new(i18n::t("current.title")).strong().size(16.0));
         ui.label(
-            RichText::new("Собран с учётом 15 уникальных персонажей, разнообразия стилей и запаса Stamina.")
+            RichText::new(i18n::t("current.subtitle"))
                 .size(12.0)
                 .color(Color32::from_rgb(140, 159, 179)),
         );
@@ -2138,7 +2223,11 @@ impl UmaBestApp {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(&cat.category_name_ru).strong().size(15.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("Сумма: {}", fmt_num(cat.total_category_score))).strong().color(Color32::from_rgb(245, 158, 11)));
+                        ui.label(
+                            RichText::new(i18n::tf("current.cat_sum", &[&fmt_num(cat.total_category_score)]))
+                                .strong()
+                                .color(Color32::from_rgb(245, 158, 11)),
+                        );
                     });
                 });
                 ui.separator();
@@ -2160,13 +2249,15 @@ impl UmaBestApp {
                                 });
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(format!(
-                                            "Оценка: {} · Скиллы: {} · Wit-шанс {}% (~{} проков) · TT: {}",
-                                            run.rank_score,
-                                            run.skill_count,
-                                            run.score_breakdown.projected_wit_proc_pct,
-                                            run.score_breakdown.expected_skill_procs,
-                                            fmt_num(run.estimated_tt_score)
+                                        RichText::new(i18n::tf(
+                                            "current.runner_metrics",
+                                            &[
+                                                &run.rank_score.to_string(),
+                                                &run.skill_count.to_string(),
+                                                &run.score_breakdown.projected_wit_proc_pct.to_string(),
+                                                &run.score_breakdown.expected_skill_procs.to_string(),
+                                                &fmt_num(run.estimated_tt_score),
+                                            ],
                                         ))
                                         .size(11.5),
                                     )
@@ -2183,14 +2274,16 @@ impl UmaBestApp {
                                     )
                                     .wrap(),
                                 );
+                                let warn_suf = if run.warnings.is_empty() {
+                                    String::new()
+                                } else {
+                                    format!(" · {}", run.warnings)
+                                };
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(format!(
-                                            "Апт: {}/{}/{}{}",
-                                            run.surface_apt,
-                                            run.distance_apt,
-                                            run.style_apt,
-                                            if run.warnings.is_empty() { String::new() } else { format!(" · {}", run.warnings) }
+                                        RichText::new(i18n::tf(
+                                            "current.apt_line",
+                                            &[&run.surface_apt, &run.distance_apt, &run.style_apt, &warn_suf],
                                         ))
                                         .size(11.5)
                                         .color(if run.warnings.is_empty() { Color32::from_rgb(140, 159, 179) } else { Color32::from_rgb(252, 211, 77) }),
@@ -2205,7 +2298,7 @@ impl UmaBestApp {
         }
 
         ui.add_space(12.0);
-        ui.label(RichText::new("Приоритет прокачки (кого перетренировать первым)").strong().size(15.5));
+        ui.label(RichText::new(i18n::t("upgrade.title")).strong().size(15.5));
         ui.add_space(6.0);
         card_box(ui, |ui| {
             egui::ScrollArea::horizontal().id_salt("upgrade_scroll").show(ui, |ui| {
@@ -2214,8 +2307,15 @@ impl UmaBestApp {
                     .max_col_width(360.0)
                     .spacing([14.0, 6.0])
                     .show(ui, |ui| {
-                        for h in ["#", "Категория", "Текущий ветеран", "План (кого качать)", "Прирост", "Рекомендация"] {
-                            ui.label(RichText::new(h).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                        for h_key in [
+                            "upgrade.col.rank",
+                            "upgrade.col.cat",
+                            "upgrade.col.current",
+                            "upgrade.col.plan",
+                            "upgrade.col.gain",
+                            "upgrade.col.action",
+                        ] {
+                            ui.label(RichText::new(i18n::t(h_key)).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
                         }
                         ui.end_row();
                         for u in &self.core.plan.upgrade_priorities {
@@ -2236,34 +2336,34 @@ impl UmaBestApp {
     fn render_friends_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let s = self.core.plan.friend_audit_summary.clone();
         ui.columns(5, |cols| {
-            stat_card(&mut cols[0], "Подписок (Following)", &s.total_following.to_string(), Color32::WHITE, None);
-            stat_card(&mut cols[1], "Ключевые", &s.keep_essential.to_string(), Color32::from_rgb(16, 185, 129), None);
-            stat_card(&mut cols[2], "Полезные", &s.keep_useful.to_string(), Color32::WHITE, None);
-            stat_card(&mut cols[3], "Дубликаты", &s.duplicate_count.to_string(), Color32::from_rgb(245, 158, 11), None);
-            stat_card(&mut cols[4], "Не актуальны", &s.outdated_count.to_string(), Color32::from_rgb(252, 165, 165), None);
+            stat_card(&mut cols[0], &i18n::t("friends.kpi.following"), &s.total_following.to_string(), Color32::WHITE, None);
+            stat_card(&mut cols[1], &i18n::t("friends.kpi.essential"), &s.keep_essential.to_string(), Color32::from_rgb(16, 185, 129), None);
+            stat_card(&mut cols[2], &i18n::t("friends.kpi.useful"), &s.keep_useful.to_string(), Color32::WHITE, None);
+            stat_card(&mut cols[3], &i18n::t("friends.kpi.duplicate"), &s.duplicate_count.to_string(), Color32::from_rgb(245, 158, 11), None);
+            stat_card(&mut cols[4], &i18n::t("friends.kpi.outdated"), &s.outdated_count.to_string(), Color32::from_rgb(252, 165, 165), None);
         });
 
         ui.add_space(10.0);
         ui.horizontal_wrapped(|ui| {
-            for (code, label, cnt) in [
-                ("all", "Все", s.total_following),
-                ("outdated", "Не актуальны", s.outdated_count),
-                ("duplicate", "Дубликаты", s.duplicate_count),
-                ("keep_useful", "Полезные", s.keep_useful),
-                ("keep_essential", "Ключевые", s.keep_essential),
+            for (code, fkey, cnt) in [
+                ("all", "friends.filter.all", s.total_following),
+                ("outdated", "friends.filter.outdated", s.outdated_count),
+                ("duplicate", "friends.filter.duplicate", s.duplicate_count),
+                ("keep_useful", "friends.filter.useful", s.keep_useful),
+                ("keep_essential", "friends.filter.essential", s.keep_essential),
             ] {
                 let active = self.friend_filter == code;
-                if tab_pill_btn(ui, &format!("{} ({})", label, cnt), active).clicked() {
+                if tab_pill_btn(ui, &i18n::tf(fkey, &[&cnt.to_string()]), active).clicked() {
                     self.friend_filter = code.to_string();
                 }
             }
-            if btn_amber_enabled(ui, !self.enrich_running, "Уточнить ветки друзей (uma.moe)").clicked() {
+            if btn_amber_enabled(ui, !self.enrich_running, &i18n::t("friends.btn.enrich")).clicked() {
                 self.start_friend_enrichment();
             }
             ui.add(
                 egui::TextEdit::singleline(&mut self.friend_search)
                     .desired_width(250.0)
-                    .hint_text("Поиск по тренеру, карте, перенту..."),
+                    .hint_text(i18n::t("friends.search_hint")),
             );
         });
 
@@ -2284,8 +2384,14 @@ impl UmaBestApp {
                     .max_col_width(300.0)
                     .spacing([14.0, 8.0])
                     .show(ui, |ui| {
-                        for h in ["Тренер / Статус", "Карта поддержки", "Перент (искрами)", "Польза для плана TT", "Вердикт"] {
-                            ui.label(RichText::new(h).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                        for h_key in [
+                            "friends.col.trainer",
+                            "friends.col.support",
+                            "friends.col.legacy",
+                            "friends.col.utility",
+                            "friends.col.verdict",
+                        ] {
+                            ui.label(RichText::new(i18n::t(h_key)).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
                         }
                         ui.end_row();
                         for f in &self.core.plan.friend_audit {
@@ -2323,9 +2429,12 @@ impl UmaBestApp {
                                     copy_req = Some(f.viewer_id.to_string());
                                 }
                                 ui.label(
-                                    RichText::new(format!("Вход: {} ({} дн.)", f.last_login_time, f.days_since_login))
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(140, 159, 179)),
+                                    RichText::new(i18n::tf(
+                                        "friends.last_login",
+                                        &[&f.last_login_time, &f.days_since_login.to_string()],
+                                    ))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(140, 159, 179)),
                                 );
                             });
 
@@ -2341,7 +2450,7 @@ impl UmaBestApp {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new(&f.parent_name).strong().size(12.0));
                                     if f.is_enriched {
-                                        color_pill(ui, "полная ветка", Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                        color_pill(ui, &i18n::t("friends.full_lineage"), Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
                                     }
                                 });
                                 ui.horizontal_wrapped(|ui| {
@@ -2358,7 +2467,7 @@ impl UmaBestApp {
 
                             ui.vertical(|ui| {
                                 if f.used_in_slots.is_empty() {
-                                    ui.label(RichText::new("Не задействован в плане").size(11.5).color(Color32::from_rgb(140, 159, 179)));
+                                    ui.label(RichText::new(i18n::t("friends.not_used")).size(11.5).color(Color32::from_rgb(140, 159, 179)));
                                 } else {
                                     for sl in &f.used_in_slots {
                                         ui.label(RichText::new(format!("• {}", sl)).size(11.5).color(Color32::from_rgb(110, 231, 183)));
@@ -2391,7 +2500,7 @@ impl UmaBestApp {
         ui.horizontal_wrapped(|ui| {
             if tab_pill_btn(
                 ui,
-                &format!("Персонажи ({})", self.core.account.owned_cards.len()),
+                &i18n::tf("account.subtab.cards", &[&self.core.account.owned_cards.len().to_string()]),
                 self.acc_subtab == AccountSubTab::Cards,
             )
             .clicked()
@@ -2400,7 +2509,7 @@ impl UmaBestApp {
             }
             if tab_pill_btn(
                 ui,
-                &format!("Карты поддержки ({})", self.core.account.owned_supports.len()),
+                &i18n::tf("account.subtab.supports", &[&self.core.account.owned_supports.len().to_string()]),
                 self.acc_subtab == AccountSubTab::Supports,
             )
             .clicked()
@@ -2409,7 +2518,7 @@ impl UmaBestApp {
             }
             if tab_pill_btn(
                 ui,
-                &format!("Перенты / Ветераны ({})", self.core.account.veterans.len()),
+                &i18n::tf("account.subtab.veterans", &[&self.core.account.veterans.len().to_string()]),
                 self.acc_subtab == AccountSubTab::Veterans,
             )
             .clicked()
@@ -2419,7 +2528,7 @@ impl UmaBestApp {
             ui.add(
                 egui::TextEdit::singleline(&mut self.acc_search)
                     .desired_width(250.0)
-                    .hint_text("Поиск по имени, типу, искрам..."),
+                    .hint_text(i18n::t("account.search_hint")),
             );
         });
         ui.add_space(8.0);
@@ -2429,7 +2538,13 @@ impl UmaBestApp {
             AccountSubTab::Cards => {
                 egui::ScrollArea::horizontal().id_salt("acc_cards_scroll").show(ui, |ui| {
                     egui::Grid::new("acc_cards_grid").striped(true).spacing([12.0, 5.0]).show(ui, |ui| {
-                        for h in ["Персонаж", "★", "Пот.", "Turf", "Dirt", "Short", "Mile", "Med", "Long", "Front", "Pace", "Late", "End"] {
+                        for h in [
+                            i18n::t("account.cards.col.chara"),
+                            "★".to_string(),
+                            i18n::t("account.cards.col.pot"),
+                            "Turf".into(), "Dirt".into(), "Short".into(), "Mile".into(), "Med".into(), "Long".into(),
+                            "Front".into(), "Pace".into(), "Late".into(), "End".into(),
+                        ] {
                             ui.label(RichText::new(h).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
                         }
                         ui.end_row();
@@ -2461,8 +2576,19 @@ impl UmaBestApp {
             AccountSubTab::Supports => {
                 egui::ScrollArea::horizontal().id_salt("acc_sups_scroll").show(ui, |ui| {
                     egui::Grid::new("acc_sups_grid").striped(true).spacing([12.0, 5.0]).show(ui, |ui| {
-                        for h in ["Карта поддержки", "Тип", "Редкость", "LB", "Ур.", "Рейтинг", "Friend%", "TrainEff%", "Spec", "Race%"] {
-                            ui.label(RichText::new(h).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                        for h_key in [
+                            "account.sups.col.name",
+                            "account.sups.col.type",
+                            "account.sups.col.rarity",
+                            "account.sups.col.lb",
+                            "account.sups.col.lv",
+                            "account.sups.col.score",
+                            "account.sups.col.friend",
+                            "account.sups.col.te",
+                            "account.sups.col.spec",
+                            "account.sups.col.race",
+                        ] {
+                            ui.label(RichText::new(i18n::t(h_key)).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
                         }
                         ui.end_row();
                         for s in &self.core.account.owned_supports {
@@ -2490,8 +2616,15 @@ impl UmaBestApp {
             AccountSubTab::Veterans => {
                 egui::ScrollArea::horizontal().id_salt("acc_vets_scroll").show(ui, |ui| {
                     egui::Grid::new("acc_vets_grid").striped(true).spacing([12.0, 5.0]).show(ui, |ui| {
-                        for h in ["Ветеран", "Оценка", "Spd / Sta / Pow / Gut / Wit", "Синие искры", "Розовые искры", "Белые ★"] {
-                            ui.label(RichText::new(h).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                        for h_key in [
+                            "account.vets.col.name",
+                            "account.vets.col.score",
+                            "account.vets.col.stats",
+                            "account.vets.col.blue",
+                            "account.vets.col.pink",
+                            "account.vets.col.white",
+                        ] {
+                            ui.label(RichText::new(i18n::t(h_key)).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
                         }
                         ui.end_row();
                         for v in &self.core.account.veterans {
@@ -2527,33 +2660,34 @@ impl UmaBestApp {
     fn render_dump_tab(&mut self, ui: &mut egui::Ui, ds: &DumpStatusDto) {
         ui.columns(2, |cols| {
             card_box(&mut cols[0], |ui| {
-                ui.label(RichText::new("Управление umadump").strong().size(16.0));
+                ui.label(RichText::new(i18n::t("dump.title")).strong().size(16.0));
                 ui.add(
                     egui::Label::new(
-                        RichText::new("Запустите UmamusumePrettyDerby.exe, войдите в игру, затем нажмите кнопку ниже — программа считает данные прямо из памяти через встроенный umadump.exe (в фоне без окна терминала) и автоматически пересчитает команду.")
+                        RichText::new(i18n::t("dump.desc"))
                             .size(12.0)
                             .color(Color32::from_rgb(140, 159, 179)),
                     )
                     .wrap(),
                 );
                 ui.add_space(8.0);
+                let missing_str = i18n::t("dump.missing");
                 ui.add(
                     egui::Label::new(format!(
                         "umadump.exe: {}",
-                        if ds.exe_found { &ds.exe_path } else { "Не найден" }
+                        if ds.exe_found { &ds.exe_path } else { &missing_str }
                     ))
                     .wrap(),
                 );
-                ui.add(egui::Label::new(format!("Папка вывода: {}", ds.output_dir)).wrap());
+                ui.add(egui::Label::new(i18n::tf("dump.output_dir", &[&ds.output_dir])).wrap());
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    if btn_primary_enabled(ui, !ds.is_running && ds.exe_found, "Сделать дамп сейчас (once)").clicked() {
+                    if btn_primary_enabled(ui, !ds.is_running && ds.exe_found, &i18n::t("dump.btn.once")).clicked() {
                         self.trigger_dump("once");
                     }
-                    if btn_amber_enabled(ui, !ds.is_running && ds.exe_found, "Фоновый режим (daemon)").clicked() {
+                    if btn_amber_enabled(ui, !ds.is_running && ds.exe_found, &i18n::t("dump.btn.daemon")).clicked() {
                         self.trigger_dump("daemon");
                     }
-                    if btn_danger_enabled(ui, ds.is_running, "Остановить").clicked() {
+                    if btn_danger_enabled(ui, ds.is_running, &i18n::t("dump.btn.stop")).clicked() {
                         self.dump_status_cache = None;
                         match self.core.dumper.stop() {
                             Ok(m) | Err(m) => self.show_toast(m),
@@ -2561,9 +2695,9 @@ impl UmaBestApp {
                     }
                 });
                 ui.add_space(6.0);
-                ui.checkbox(&mut self.dump_verbose, "Подробный лог (--verbose)");
+                ui.checkbox(&mut self.dump_verbose, i18n::t("dump.verbose"));
                 ui.horizontal(|ui| {
-                    ui.label("global-metadata.dat (опц.):");
+                    ui.label(i18n::t("dump.metadata_label"));
                     ui.add(egui::TextEdit::singleline(&mut self.dump_meta_path).desired_width(ui.available_width()));
                 });
                 ui.add_space(10.0);
@@ -2583,17 +2717,17 @@ impl UmaBestApp {
                     .show(ui, |ui| {
                         let mut pick_req = false;
                         let msg = if hovering {
-                            "Отпустите umadump.exe здесь для установки"
+                            i18n::t("dump.drop_release")
                         } else if ds.exe_found {
-                            "Перетащите сюда новый umadump.exe для обновления"
+                            i18n::t("dump.drop_update")
                         } else {
-                            "Перетащите скачанный umadump.exe прямо сюда"
+                            i18n::t("dump.drop_install")
                         };
                         row_split_right(
                             ui,
                             28.0,
                             |ui| {
-                                if btn_secondary(ui, "Выбрать umadump.exe...").clicked() {
+                                if btn_secondary(ui, &i18n::t("dump.btn.browse")).clicked() {
                                     pick_req = true;
                                 }
                             },
@@ -2620,7 +2754,7 @@ impl UmaBestApp {
                         }
                     });
                 ui.add_space(10.0);
-                ui.label(RichText::new("Файлы дампа").strong());
+                ui.label(RichText::new(i18n::t("dump.files_title")).strong());
                 egui::Grid::new("dump_files_grid").striped(true).spacing([14.0, 4.0]).show(ui, |ui| {
                     for (fname, ts) in &ds.file_timestamps {
                         ui.monospace(fname);
@@ -2632,9 +2766,9 @@ impl UmaBestApp {
 
             card_box(&mut cols[1], |ui| {
                 let txt = if ds.is_running {
-                    format!("Выполняется ({})...", ds.mode)
+                    i18n::tf("dump.status.running", &[&ds.mode])
                 } else {
-                    format!("Готов (код: {})", ds.exit_code)
+                    i18n::tf("dump.status.ready", &[&ds.exit_code.to_string()])
                 };
                 row_split_right(
                     ui,
@@ -2643,7 +2777,7 @@ impl UmaBestApp {
                         status_pill(ui, &txt, !ds.is_running);
                     },
                     |ui| {
-                        ui.label(RichText::new("Лог umadump").strong().size(16.0));
+                        ui.label(RichText::new(i18n::t("dump.log_title")).strong().size(16.0));
                     },
                 );
                 ui.separator();
@@ -2659,9 +2793,10 @@ impl UmaBestApp {
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
                                 let log_str = ds.logs.join("\n");
+                                let empty_log = i18n::t("dump.log_empty");
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(if log_str.is_empty() { "Ожидание запуска..." } else { &log_str })
+                                        RichText::new(if log_str.is_empty() { &empty_log } else { &log_str })
                                             .monospace()
                                             .size(11.5)
                                             .color(Color32::from_rgb(167, 243, 208)),
@@ -2678,13 +2813,15 @@ impl UmaBestApp {
         let mut restore_chara: Option<i32> = None;
         let mut test_key = false;
         let mut save_cfg = false;
+        let mut lang_change: Option<String> = None;
+        let ctx_clone = ui.ctx().clone();
 
         ui.columns(2, |cols| {
             card_box(&mut cols[0], |ui| {
-                ui.label(RichText::new("Подключение к uma.moe (подбор 2-го перента)").strong().size(15.5));
+                ui.label(RichText::new(i18n::t("settings.umamoe_title")).strong().size(15.5));
                 ui.add(
                     egui::Label::new(
-                        RichText::new("Для живого поиска перентов и доноров карт через API uma.moe/api/v3/search нужен бесплатный API-ключ:")
+                        RichText::new(i18n::t("settings.umamoe_desc"))
                             .size(12.0)
                             .color(Color32::from_rgb(140, 159, 179)),
                     )
@@ -2694,7 +2831,7 @@ impl UmaBestApp {
                 ui.label("uma.moe X-API-Key:");
                 ui.horizontal(|ui| {
                     ui.add(egui::TextEdit::singleline(&mut self.cfg_apikey).password(true).desired_width(340.0));
-                    if btn_secondary(ui, "Проверить ключ").clicked() {
+                    if btn_secondary(ui, &i18n::t("settings.btn.test_key")).clicked() {
                         test_key = true;
                     }
                 });
@@ -2708,35 +2845,50 @@ impl UmaBestApp {
                 }
 
                 ui.add_space(14.0);
-                ui.label(RichText::new("Пути к файлам").strong().size(15.5));
+                ui.label(RichText::new(i18n::t("settings.paths_title")).strong().size(15.5));
                 ui.add_space(4.0);
-                ui.label("Путь к master.mdb (пусто для автопоиска Steam):");
+                ui.label(i18n::t("settings.master_path"));
                 ui.add(egui::TextEdit::singleline(&mut self.cfg_master).desired_width(ui.available_width()));
                 ui.add_space(4.0);
-                ui.label("Папка с JSON-файлами umadump:");
+                ui.label(i18n::t("settings.umadump_dir"));
                 ui.add(egui::TextEdit::singleline(&mut self.cfg_umadump_dir).desired_width(ui.available_width()));
                 ui.add_space(4.0);
-                ui.label("Путь к umadump.exe:");
+                ui.label(i18n::t("settings.umadump_exe"));
                 ui.add(egui::TextEdit::singleline(&mut self.cfg_umadump_exe).desired_width(ui.available_width()));
             });
 
             card_box(&mut cols[1], |ui| {
-                ui.label(RichText::new("Параметры оптимизатора Team Trials").strong().size(15.5));
+                ui.label(RichText::new(i18n::t("settings.lang_title")).strong().size(15.5));
+                ui.add_space(4.0);
+                if let Some(code) = render_lang_selector_full(ui, "settings_lang_combo", 220.0) {
+                    lang_change = Some(code);
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(i18n::t("settings.lang_hint"))
+                            .size(11.5)
+                            .color(Color32::from_rgb(140, 159, 179)),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(12.0);
+                ui.label(RichText::new(i18n::t("settings.opt_title")).strong().size(15.5));
                 ui.add_space(6.0);
-                ui.checkbox(&mut self.cfg_allow_apt, "Разрешать персонажей с аптитудой B / C (если исправимо перентами до A)");
-                ui.checkbox(&mut self.cfg_diversity, "Предпочитать разные стили бега внутри категории (3 разных стиля = макс. бонусы позиционирования)");
+                ui.checkbox(&mut self.cfg_allow_apt, i18n::t("settings.allow_apt"));
+                ui.checkbox(&mut self.cfg_diversity, i18n::t("settings.diversity"));
                 ui.add_space(8.0);
-                ui.label("Режим выбора сценария тренировки:");
+                ui.label(i18n::t("settings.scenario_mode"));
                 let mut scen_opts: Vec<(String, String)> = vec![(
                     "auto".to_string(),
-                    "Авто (лучший сценарий на каждую дистанцию — рекомендуется)".to_string(),
+                    i18n::t("settings.scenario_auto"),
                 )];
                 let mut avail_scens: Vec<&MasterScenario> = self.core.master.scenarios.values().collect();
                 avail_scens.sort_by(|a, b| b.sort_id.cmp(&a.sort_id).then_with(|| b.scenario_id.cmp(&a.scenario_id)));
                 for sc in avail_scens {
+                    let s_lbl = scenario_label(sc.scenario_id, &sc.short_name);
                     scen_opts.push((
                         sc.scenario_id.to_string(),
-                        format!("Только {}", scenario_label(sc.scenario_id, &sc.short_name)),
+                        i18n::tf("settings.scenario_only", &[s_lbl]),
                     ));
                 }
                 let cur_lbl = scen_opts
@@ -2757,10 +2909,10 @@ impl UmaBestApp {
 
                 ui.add_space(14.0);
                 ui.horizontal_wrapped(|ui| {
-                    if btn_primary(ui, "Сохранить настройки и пересчитать").clicked() {
+                    if btn_primary(ui, &i18n::t("settings.btn.save")).clicked() {
                         save_cfg = true;
                     }
-                    if btn_secondary(ui, "Открыть мастер настройки").clicked() {
+                    if btn_secondary(ui, &i18n::t("settings.btn.wizard")).clicked() {
                         self.show_setup_wizard = true;
                     }
                     if !self.cfg_save_msg.is_empty() {
@@ -2769,13 +2921,14 @@ impl UmaBestApp {
                 });
 
                 ui.add_space(16.0);
-                ui.label(RichText::new("Исключённые персонажи").strong().size(15.0));
+                ui.label(RichText::new(i18n::t("settings.excluded_title")).strong().size(15.0));
                 if self.core.config.excluded_chara_ids.is_empty() {
-                    ui.label(RichText::new("Нет исключённых персонажей.").color(Color32::from_rgb(140, 159, 179)));
+                    ui.label(RichText::new(i18n::t("settings.excluded_none")).color(Color32::from_rgb(140, 159, 179)));
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         for &cid in &self.core.config.excluded_chara_ids {
-                            if btn_secondary(ui, &format!("↺ {} (#{} — вернуть)", self.core.master.get_chara_name(cid), cid)).clicked() {
+                            let cname = self.core.master.get_chara_name(cid);
+                            if btn_secondary(ui, &i18n::tf("settings.excluded_restore", &[&cname, &cid.to_string()])).clicked() {
                                 restore_chara = Some(cid);
                             }
                         }
@@ -2784,6 +2937,9 @@ impl UmaBestApp {
             });
         });
 
+        if let Some(code) = lang_change {
+            self.switch_language(&ctx_clone, &code);
+        }
         if test_key {
             let k = self.cfg_apikey.clone();
             self.start_key_test(&k);
@@ -2801,8 +2957,8 @@ impl UmaBestApp {
             self.core.config.scenario_mode = self.cfg_scenario_mode.clone();
             self.core.save_config();
             self.core.reload_data(paths_changed);
-            self.cfg_save_msg = "Сохранено!".to_string();
-            self.show_toast("Настройки сохранены");
+            self.cfg_save_msg = i18n::t("settings.saved_inline");
+            self.show_toast(i18n::t("toast.settings_saved"));
         }
         if let Some(cid) = restore_chara {
             self.core.config.excluded_chara_ids.retain(|&x| x != cid);
@@ -2885,6 +3041,7 @@ impl UmaBestApp {
                 ui.set_width(inner_w);
                 ui.set_max_width(inner_w);
 
+                let mut wiz_lang: Option<String> = None;
                 row_split_right(
                     ui,
                     28.0,
@@ -2892,13 +3049,19 @@ impl UmaBestApp {
                         if btn_secondary(ui, "✕").clicked() {
                             close_skip = true;
                         }
+                        if let Some(code) = render_lang_selector(ui, "wizard_lang_combo") {
+                            wiz_lang = Some(code);
+                        }
                     },
                     |ui| {
-                        ui.label(RichText::new("Первичная настройка UmaBest").strong().size(18.0).color(Color32::WHITE));
+                        ui.label(RichText::new(i18n::t("wizard.title")).strong().size(18.0).color(Color32::WHITE));
                     },
                 );
+                if let Some(code) = wiz_lang {
+                    self.switch_language(ctx, &code);
+                }
                 ui.label(
-                    RichText::new("Быстрая подготовка к работе на новом ПК — занимает меньше минуты.")
+                    RichText::new(i18n::t("wizard.subtitle"))
                         .size(12.0)
                         .color(Color32::from_rgb(140, 159, 179)),
                 );
@@ -2917,18 +3080,22 @@ impl UmaBestApp {
                                 |ui| {
                                     status_pill(
                                         ui,
-                                        if dumper_installed { "✓ Установлен" } else { "Требуется" },
+                                        &if dumper_installed {
+                                            i18n::t("wizard.installed")
+                                        } else {
+                                            i18n::t("wizard.required")
+                                        },
                                         dumper_installed,
                                     );
                                 },
                                 |ui| {
-                                    ui.label(RichText::new("Шаг 1. Утилита umadump.exe").strong().size(15.0).color(Color32::WHITE));
+                                    ui.label(RichText::new(i18n::t("wizard.step1_title")).strong().size(15.0).color(Color32::WHITE));
                                 },
                             );
                             ui.add_space(4.0);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new("Для чтения карт, персонажей, ветеранов и друзей аккаунта используется внешняя утилита umadump. Скачайте свежий релиз и перетащите umadump.exe в область ниже — программа сама установит его в нужную папку.")
+                                    RichText::new(i18n::t("wizard.step1_desc"))
                                         .size(12.0)
                                         .color(Color32::from_rgb(180, 194, 208)),
                                 )
@@ -2936,7 +3103,7 @@ impl UmaBestApp {
                             );
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                if btn_secondary(ui, "Открыть страницу umadump (GitHub) ↗").clicked() {
+                                if btn_secondary(ui, &i18n::t("wizard.step1_github")).clicked() {
                                     ctx.open_url(egui::OpenUrl::new_tab("https://github.com/werseter/umadump/releases"));
                                 }
                                 ui.label(
@@ -2973,14 +3140,14 @@ impl UmaBestApp {
                                     ui.vertical_centered(|ui| {
                                         if is_hovering_file {
                                             ui.label(
-                                                RichText::new("Отпустите umadump.exe здесь для автоматической установки")
+                                                RichText::new(i18n::t("wizard.step1_drop_release"))
                                                     .strong()
                                                     .size(13.5)
                                                     .color(Color32::from_rgb(110, 231, 183)),
                                             );
                                         } else if dumper_installed {
                                             ui.label(
-                                                RichText::new("✓ umadump.exe установлен и готов к работе")
+                                                RichText::new(i18n::t("wizard.step1_ready"))
                                                     .strong()
                                                     .size(13.5)
                                                     .color(Color32::from_rgb(110, 231, 183)),
@@ -2995,19 +3162,19 @@ impl UmaBestApp {
                                             );
                                         } else {
                                             ui.label(
-                                                RichText::new("Перетащите файл umadump.exe сюда")
+                                                RichText::new(i18n::t("wizard.step1_drop_here"))
                                                     .strong()
                                                     .size(14.0)
                                                     .color(Color32::WHITE),
                                             );
                                             ui.label(
-                                                RichText::new("или выберите файл вручную через проводник Windows")
+                                                RichText::new(i18n::t("wizard.step1_browse_hint"))
                                                     .size(11.5)
                                                     .color(Color32::from_rgb(140, 159, 179)),
                                             );
                                         }
                                         ui.add_space(6.0);
-                                        if btn_primary(ui, "Выбрать umadump.exe...").clicked() {
+                                        if btn_primary(ui, &i18n::t("wizard.step1_browse_btn")).clicked() {
                                             do_pick_file = true;
                                         }
                                     });
@@ -3033,16 +3200,24 @@ impl UmaBestApp {
                                 ui,
                                 24.0,
                                 |ui| {
-                                    status_pill(ui, if has_key { "Ключ введён" } else { "Опционально" }, has_key);
+                                    status_pill(
+                                        ui,
+                                        &if has_key {
+                                            i18n::t("wizard.key_entered")
+                                        } else {
+                                            i18n::t("wizard.optional")
+                                        },
+                                        has_key,
+                                    );
                                 },
                                 |ui| {
-                                    ui.label(RichText::new("Шаг 2. API-ключ uma.moe").strong().size(15.0).color(Color32::WHITE));
+                                    ui.label(RichText::new(i18n::t("wizard.step2_title")).strong().size(15.0).color(Color32::WHITE));
                                 },
                             );
                             ui.add_space(4.0);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new("Бесплатный ключ X-API-Key на uma.moe позволяет автоматически подбирать 2-го Rental перента и доноров карт поддержки MLB прямо в приложении.")
+                                    RichText::new(i18n::t("wizard.step2_desc"))
                                         .size(12.0)
                                         .color(Color32::from_rgb(180, 194, 208)),
                                 )
@@ -3050,7 +3225,7 @@ impl UmaBestApp {
                             );
                             ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
-                                if btn_secondary(ui, "Открыть uma.moe ↗").clicked() {
+                                if btn_secondary(ui, &i18n::t("wizard.step2_open")).clicked() {
                                     ctx.open_url(egui::OpenUrl::new_tab("https://uma.moe/"));
                                 }
                                 ui.label(
@@ -3068,12 +3243,17 @@ impl UmaBestApp {
                                     egui::TextEdit::singleline(&mut self.cfg_apikey)
                                         .password(!self.setup_show_key)
                                         .desired_width(input_w)
-                                        .hint_text("Вставьте ваш X-API-Key..."),
+                                        .hint_text(i18n::t("wizard.step2_hint")),
                                 );
-                                if btn_secondary(ui, if self.setup_show_key { "Скрыть" } else { "Показать" }).clicked() {
+                                let vis_lbl = if self.setup_show_key {
+                                    i18n::t("wizard.hide")
+                                } else {
+                                    i18n::t("wizard.show")
+                                };
+                                if btn_secondary(ui, &vis_lbl).clicked() {
                                     self.setup_show_key = !self.setup_show_key;
                                 }
-                                if btn_secondary(ui, "Проверить").clicked() {
+                                if btn_secondary(ui, &i18n::t("wizard.check")).clicked() {
                                     do_test_key = true;
                                 }
                             });
@@ -3093,10 +3273,10 @@ impl UmaBestApp {
                             Vec2::new(ui.available_width(), 30.0),
                             egui::Layout::right_to_left(egui::Align::Center),
                             |ui| {
-                                if btn_primary(ui, "Сохранить и начать").clicked() {
+                                if btn_primary(ui, &i18n::t("wizard.save_start")).clicked() {
                                     close_save = true;
                                 }
-                                if btn_secondary(ui, "Настроить позже").clicked() {
+                                if btn_secondary(ui, &i18n::t("wizard.later")).clicked() {
                                     close_skip = true;
                                 }
                             },
@@ -3130,7 +3310,7 @@ impl UmaBestApp {
             self.core.save_config();
             self.sync_config_fields();
             self.show_setup_wizard = false;
-            self.show_toast("Настройки сохранены!");
+            self.show_toast(i18n::t("toast.settings_saved"));
         } else if close_skip {
             self.core.config.onboarding_completed = true;
             self.core.save_config();
@@ -3177,7 +3357,8 @@ fn pick_exe_file_dialog() -> Option<PathBuf> {
 
     let mut file_buf = vec![0_u16; 1024];
     let filter: Vec<u16> = "Executable (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0".encode_utf16().collect();
-    let title: Vec<u16> = "Выберите umadump.exe\0".encode_utf16().collect();
+    let title_str = format!("{}\0", i18n::t("wizard.file_dialog_title"));
+    let title: Vec<u16> = title_str.encode_utf16().collect();
 
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
@@ -3220,6 +3401,42 @@ fn pick_exe_file_dialog() -> Option<PathBuf> {
     } else {
         Some(PathBuf::from(path_str))
     }
+}
+
+fn render_lang_selector(ui: &mut egui::Ui, id_salt: &str) -> Option<String> {
+    let cur = i18n::current_meta();
+    let avail = i18n::available_locales();
+    let mut picked: Option<String> = None;
+    egui::ComboBox::from_id_salt(id_salt)
+        .width(64.0)
+        .selected_text(RichText::new(&cur.short).strong().size(12.0))
+        .show_ui(ui, |ui| {
+            for loc in avail {
+                let lbl = format!("{} — {}", loc.short, loc.name);
+                if ui.selectable_label(loc.code.eq_ignore_ascii_case(&cur.code), lbl).clicked() {
+                    picked = Some(loc.code);
+                }
+            }
+        });
+    picked
+}
+
+fn render_lang_selector_full(ui: &mut egui::Ui, id_salt: &str, width: f32) -> Option<String> {
+    let cur = i18n::current_meta();
+    let avail = i18n::available_locales();
+    let mut picked: Option<String> = None;
+    egui::ComboBox::from_id_salt(id_salt)
+        .width(width)
+        .selected_text(format!("{} — {}", cur.short, cur.name))
+        .show_ui(ui, |ui| {
+            for loc in avail {
+                let lbl = format!("{} — {}", loc.short, loc.name);
+                if ui.selectable_label(loc.code.eq_ignore_ascii_case(&cur.code), lbl).clicked() {
+                    picked = Some(loc.code);
+                }
+            }
+        });
+    picked
 }
 
 fn scenario_label(sid: i32, fallback: &str) -> &str {
@@ -3415,7 +3632,11 @@ fn render_stat_bar(ui: &mut egui::Ui, label: &str, proj: i32, target: i32, cap: 
                     ui.label(RichText::new(proj.to_string()).strong().size(12.5).color(Color32::from_rgb(251, 191, 36)));
                 });
             });
-            ui.label(RichText::new(format!("цель {} · кап {}", target, cap)).size(10.0).color(Color32::from_rgb(140, 159, 179)));
+            ui.label(
+                RichText::new(i18n::tf("modal.stat.target_cap", &[&target.to_string(), &cap.to_string()]))
+                    .size(10.0)
+                    .color(Color32::from_rgb(140, 159, 179)),
+            );
             let frac = ((proj as f32) / (cap.max(1) as f32)).clamp(0.0, 1.0);
             ui.add(egui::ProgressBar::new(frac).desired_height(5.0).fill(Color32::from_rgb(16, 185, 129)));
         });
@@ -3763,7 +3984,10 @@ fn render_skill_pill(
 
     let click = ui
         .interact(resp.rect, ui.next_auto_id(), egui::Sense::click())
-        .on_hover_text(format!("{}\n{} · {} · прок {}%", sk.name, sk.skill_type_label, sk.source, sk.reliability_pct))
+        .on_hover_text(i18n::tf(
+            "modal.skills.hover_tip",
+            &[&sk.name, &sk.skill_type_label, &sk.source, &sk.reliability_pct.to_string()],
+        ))
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = click.hovered();
     let final_brd = if selected {
@@ -3800,12 +4024,12 @@ fn render_skill_pill(
     if click.clicked() { Some(resp.rect) } else { None }
 }
 
-fn tier_label_ru(tier: &str) -> &'static str {
+fn tier_label(tier: &str) -> String {
     match tier {
-        "rainbow" => "Радужный (Ульта)",
-        "pink" => "Розовый (Эволюция)",
-        "gold" => "Золотой (Gold)",
-        _ => "Белый (White)",
+        "rainbow" => i18n::t("tier.rainbow"),
+        "pink" => i18n::t("tier.pink"),
+        "gold" => i18n::t("tier.gold"),
+        _ => i18n::t("tier.white"),
     }
 }
 

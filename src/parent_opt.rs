@@ -1,4 +1,5 @@
 use crate::affinity::{affinity_badge, AffinityCalculator};
+use crate::i18n;
 use crate::models::*;
 use std::collections::HashMap;
 
@@ -120,11 +121,11 @@ pub fn build_parent_plan(
             if let Ok(aid) = uc.account_id.parse::<i64>() {
                 if account.friend_by_id.contains_key(&aid) {
                     uc.is_following_friend = true;
-                    uc.source_label = "Уже в друзьях (uma.moe)".to_string();
+                    uc.source_label = i18n::t("parent.src_friend_umamoe");
                 }
             }
             if uc.source_label.is_empty() {
-                uc.source_label = "uma.moe".to_string();
+                uc.source_label = i18n::t("parent.src_umamoe");
             }
             merged_by_acc.insert(uc.account_id.clone(), uc);
             uma_moe_only_count += 1;
@@ -201,12 +202,19 @@ pub fn build_parent_plan(
         }
         let friend_shown = plan.uma_moe_candidates.iter().filter(|c| c.is_following_friend).count();
         plan.search_status = if uma_moe_only_count > 0 {
-            format!("Показано {} (из друзей: {}, uma.moe: {})", plan.uma_moe_candidates.len(), friend_shown, uma_moe_only_count)
+            i18n::tf(
+                "parent.status_found",
+                &[
+                    &plan.uma_moe_candidates.len().to_string(),
+                    &friend_shown.to_string(),
+                    &uma_moe_only_count.to_string(),
+                ],
+            )
         } else {
-            format!("Подобрано из ваших друзей ({}). Нажмите «Подобрать на uma.moe» для поиска ещё лучших.", friend_shown)
+            i18n::tf("parent.status_friends_only", &[&friend_shown.to_string()])
         };
     } else {
-        plan.search_status = "Ожидает поиска на uma.moe (или используйте готовый UQL-запрос)".to_string();
+        plan.search_status = i18n::t("parent.status_waiting");
     }
 
     plan
@@ -227,7 +235,7 @@ fn from_following_friend(ff: &FollowingFriend) -> UmaMoeCandidate {
     };
     if ff.is_enriched_from_uma_moe {
         c.candidate_key = format!("friend:{}:{}:full", ff.viewer_id, ff.parent_card_id);
-        c.source_label = "Уже в друзьях (полная ветка)".to_string();
+        c.source_label = i18n::t("parent.src_friend_full");
         c.left_card_id = ff.left_card_id;
         c.left_chara_id = ff.left_chara_id;
         c.left_name = ff.left_name.clone();
@@ -247,7 +255,7 @@ fn from_following_friend(ff: &FollowingFriend) -> UmaMoeCandidate {
         c.right_win_saddles = ff.right_win_saddles.clone();
     } else {
         c.candidate_key = format!("friend:{}:{}", ff.viewer_id, ff.parent_card_id);
-        c.source_label = "Уже в друзьях (main из umadump)".to_string();
+        c.source_label = i18n::t("parent.src_friend_main");
         c.white_count = ff.parent_white_count;
         c.blue_tags = ff.parent_blue_tags.clone();
         c.pink_tags = ff.parent_pink_tags.clone();
@@ -287,25 +295,27 @@ fn build_ideal_blueprint(
         bp.needed_pink_name = surf_name.to_string();
         bp.needed_pink_stars = need_surf.clamp(3, 9);
         bp.secondary_pink_name = dist_name.to_string();
-        bp.note = format!("Нужен {} ≥ {}★ для выхода поверхности на A ({} + свой P1 = {}★).", surf_name, bp.needed_pink_stars, surf_name, p1_surf);
+        bp.note = i18n::tf(
+            "parent.bp_need_surf",
+            &[surf_name, &bp.needed_pink_stars.to_string(), &p1_surf.to_string()],
+        );
     } else if need_dist > 0 {
         bp.needed_pink_name = dist_name.to_string();
         bp.needed_pink_stars = need_dist.clamp(3, 9);
         bp.secondary_pink_name = surf_name.to_string();
-        bp.note = format!("Нужен {} ≥ {}★ для выхода дистанции на A.", dist_name, bp.needed_pink_stars);
+        bp.note = i18n::tf("parent.bp_need_dist", &[dist_name, &bp.needed_pink_stars.to_string()]);
     } else {
         bp.needed_pink_name = dist_name.to_string();
         bp.needed_pink_stars = 6;
         bp.secondary_pink_name = style_name_en(style_id).to_string();
-        bp.note = format!("Базовые аптитуды уже A — ищем максимум {}★ для апгрейда в S-ранг + белые искры/URA.", dist_name);
+        bp.note = i18n::tf("parent.bp_upgrade_s", &[dist_name]);
     }
 
     bp.needed_blue_priority = match cat_index {
-        3 => "Stamina 9★ (или Stamina 6★ + Power 3★)",
-        2 => "Stamina 6-9★ / Speed 6-9★",
-        _ => "Power 6-9★ или Stamina 6★ / Speed 6-9★",
-    }
-    .to_string();
+        3 => i18n::t("parent.blue_long"),
+        2 => "Stamina 6-9★ / Speed 6-9★".to_string(),
+        _ => i18n::t("parent.blue_default"),
+    };
 
     let p1_chara = p1_vet.map(|v| v.chara_id).unwrap_or(0);
     let top_charas = affinity.get_top_affinity_charas(trainee.chara_id, p1_chara, 5);

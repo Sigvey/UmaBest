@@ -4,6 +4,7 @@ mod affinity;
 mod deck_opt;
 mod friend_audit;
 mod http_native;
+mod i18n;
 mod img_cache;
 mod master_db;
 mod models;
@@ -145,6 +146,16 @@ fn run_self_test(out_path: &str, app_dir: PathBuf) {
     let elapsed_ms = sw.elapsed().as_millis();
 
     let mut lines = Vec::new();
+    let parity_ok = match i18n::verify_builtin_parity() {
+        Ok(cnt) => {
+            lines.push(format!("I18N_PARITY=OK ({} keys)", cnt));
+            true
+        }
+        Err(errs) => {
+            lines.push(format!("I18N_PARITY=FAIL {}", errs.join(" | ")));
+            false
+        }
+    };
     lines.push(format!("ELAPSED_MS={}", elapsed_ms));
     lines.push(format!("MASTER_LOADED={} MSG={}", core.master.is_loaded, core.master.load_message));
     lines.push(format!(
@@ -199,6 +210,9 @@ fn run_self_test(out_path: &str, app_dir: PathBuf) {
     ));
 
     let _ = fs::write(out_path, lines.join("\n"));
+    if !parity_ok {
+        std::process::exit(2);
+    }
 }
 
 fn build_app_icon() -> egui::IconData {
@@ -277,6 +291,7 @@ fn build_app_icon() -> egui::IconData {
 
 fn main() {
     let app_dir = resolve_app_dir();
+    ui::init_i18n_early(&app_dir);
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--self-test" {
         run_self_test(&args[2], app_dir);
@@ -288,7 +303,7 @@ fn main() {
             .with_inner_size([1440.0, 920.0])
             .with_min_inner_size([1024.0, 680.0])
             .with_icon(Arc::new(build_app_icon()))
-            .with_title("UmaBest — Team Trials Оптимизатор"),
+            .with_title(i18n::t("app.window_title")),
         ..Default::default()
     };
 

@@ -1,3 +1,4 @@
+use crate::i18n;
 use libloading::{Library, Symbol};
 use std::ffi::c_void;
 use std::ptr;
@@ -204,7 +205,7 @@ pub fn http_get_bytes(url: &str, headers: &[(&str, &str)], timeout_ms: u32) -> R
             p_close(h_req);
             p_close(h_connect);
             p_close(h_session);
-            return Err("Ошибка сетевого запроса (WinHttpSendRequest)".to_string());
+            return Err(i18n::t("net.err_send"));
         }
 
         let ok_recv = p_recv(h_req, ptr::null_mut());
@@ -212,7 +213,7 @@ pub fn http_get_bytes(url: &str, headers: &[(&str, &str)], timeout_ms: u32) -> R
             p_close(h_req);
             p_close(h_connect);
             p_close(h_session);
-            return Err("Ошибка получения ответа (WinHttpReceiveResponse)".to_string());
+            return Err(i18n::t("net.err_recv"));
         }
 
         let mut status_code: u32 = 0;

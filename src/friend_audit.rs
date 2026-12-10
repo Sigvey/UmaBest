@@ -1,3 +1,4 @@
+use crate::i18n;
 use crate::models::*;
 use chrono::{Local, NaiveDateTime};
 use std::collections::{HashMap, HashSet};
@@ -40,7 +41,7 @@ pub fn analyze_friends(account: &AccountData, plan: &mut TeamTrialsPlan) {
                     friend_parent_slots
                         .entry(cand.account_id.clone())
                         .or_default()
-                        .push(format!("{} (Перент #{})", slot_desc, rank));
+                        .push(i18n::tf("parent.slot_rank_suffix", &[&slot_desc, &rank.to_string()]));
                 }
             }
         }
@@ -54,7 +55,11 @@ pub fn analyze_friends(account: &AccountData, plan: &mut TeamTrialsPlan) {
             viewer_id: ff.viewer_id,
             name: ff.name.clone(),
             friend_state: ff.friend_state,
-            friend_state_label: if ff.friend_state == 3 { "Взаимный" } else { "Подписка" }.to_string(),
+            friend_state_label: if ff.friend_state == 3 {
+                i18n::t("friend.state_mutual")
+            } else {
+                i18n::t("friend.state_following")
+            },
             last_login_time: ff.last_login_time.clone(),
             support_card_id: ff.support_card_id,
             support_card_name: if ff.support_card_name.is_empty() {
@@ -85,15 +90,15 @@ pub fn analyze_friends(account: &AccountData, plan: &mut TeamTrialsPlan) {
 
         let mut sup_util = 0.0;
         if ff.support_card_id <= 0 {
-            e.support_note = "Карта не указана".to_string();
+            e.support_note = i18n::t("friend.sup_none");
         } else if user_owns_same_or_better {
-            e.support_note = format!("У вас уже есть (LB{}) — заимствовать не нужно", owned.unwrap().limit_break);
+            e.support_note = i18n::tf("friend.sup_owned", &[&owned.unwrap().limit_break.to_string()]);
         } else if ff.support_rarity_label == "R"
             || (ff.support_rarity_label == "SR" && ff.support_limit_break < 4)
             || ff.support_limit_break < 3
         {
             sup_util = 8.0;
-            e.support_note = format!("Низкий LB ({} LB{}) — слабо для заимствования", e.support_rarity, ff.support_limit_break);
+            e.support_note = i18n::tf("friend.sup_low_lb", &[&e.support_rarity, &ff.support_limit_break.to_string()]);
         } else {
             sup_util = ff.support_score * 0.45;
             if ff.support_limit_break == 4 && ff.support_rarity_label == "SSR" {
@@ -102,15 +107,15 @@ pub fn analyze_friends(account: &AccountData, plan: &mut TeamTrialsPlan) {
             if is_plan_borrow {
                 let slots = used_borrow_slots.unwrap();
                 sup_util += 65.0;
-                e.support_note = format!("Нужна как Borrow в плане ({} слот.)", slots.len());
+                e.support_note = i18n::tf("friend.sup_needed", &[&slots.len().to_string()]);
                 for s in slots {
-                    e.used_in_slots.push(format!("Дека: {}", s));
+                    e.used_in_slots.push(i18n::tf("friend.used_deck", &[s]));
                 }
             } else {
-                e.support_note = format!(
-                    "Нет у вас в таком LB (у вас {})",
-                    owned.map(|o| format!("LB{}", o.limit_break)).unwrap_or_else(|| "нет".to_string())
-                );
+                let own_lbl = owned
+                    .map(|o| format!("LB{}", o.limit_break))
+                    .unwrap_or_else(|| i18n::t("friend.owned_none"));
+                e.support_note = i18n::tf("friend.sup_rare_missing", &[&own_lbl]);
             }
         }
         e.support_utility_score = (sup_util * 10.0).round() / 10.0;
@@ -119,7 +124,11 @@ pub fn analyze_friends(account: &AccountData, plan: &mut TeamTrialsPlan) {
         if ff.is_enriched_from_uma_moe {
             sum.enriched_count += 1;
         }
-        e.parent_name = if ff.parent_name.is_empty() { "Нет данных".to_string() } else { ff.parent_name.clone() };
+        e.parent_name = if ff.parent_name.is_empty() {
+            i18n::t("friend.parent_none_data")
+        } else {
+            ff.parent_name.clone()
+        };
         e.parent_blue_tags = if ff.is_enriched_from_uma_moe && !ff.lineage_blue_tags.is_empty() {
             ff.lineage_blue_tags.clone()
         } else {
@@ -153,16 +162,19 @@ pub fn analyze_friends(account: &AccountData, plan: &mut TeamTrialsPlan) {
         }
 
         if ff.parent_card_id <= 0 {
-            e.parent_note = "Перент не выставлен".to_string();
+            e.parent_note = i18n::t("friend.parent_not_set");
             par_util = 0.0;
         } else if p_slots.is_some_and(|ps| !ps.is_empty()) {
-            e.parent_note = format!("Подходит для {} слот. плана TT", p_slots.unwrap().len());
+            e.parent_note = i18n::tf("friend.parent_fits", &[&p_slots.unwrap().len().to_string()]);
         } else if max_single_blue >= 3 && e.parent_white_count >= 4 {
-            e.parent_note = format!("Хороший main 3★ синяя, {} бел.", e.parent_white_count);
+            e.parent_note = i18n::tf("friend.parent_good_main", &[&e.parent_white_count.to_string()]);
         } else if blue_stars <= 1 && e.parent_white_count < 3 {
-            e.parent_note = "Слабые искры (1★ синяя и мало белых)".to_string();
+            e.parent_note = i18n::t("friend.parent_weak");
         } else {
-            e.parent_note = format!("Синие {}★, розовые {}★, белые {}", blue_stars, main_pink, e.parent_white_count);
+            e.parent_note = i18n::tf(
+                "friend.parent_summary",
+                &[&blue_stars.to_string(), &main_pink.to_string(), &e.parent_white_count.to_string()],
+            );
         }
 
         e.parent_utility_score = (par_util * 10.0).round() / 10.0;
@@ -203,43 +215,42 @@ pub fn analyze_friends(account: &AccountData, plan: &mut TeamTrialsPlan) {
 
         if used_in_plan {
             e.verdict = "keep_essential".to_string();
-            e.verdict_label_ru = "Ключевой".to_string();
-            e.verdict_reason = "Активно используется в вашем плане Team Trials.".to_string();
+            e.verdict_label_ru = i18n::t("friend.verdict_essential");
+            e.verdict_reason = i18n::t("friend.verdict_essential_reason");
             sum.keep_essential += 1;
         } else if is_dup && !good_parent {
             e.verdict = "duplicate".to_string();
-            e.verdict_label_ru = "Дубликат (можно отписаться)".to_string();
-            e.verdict_reason = format!(
-                "Эта карта ({} LB{}) уже есть у нескольких более сильных друзей, а перент не востребован.",
-                e.support_card_name, e.support_lb
+            e.verdict_label_ru = i18n::t("friend.verdict_duplicate");
+            e.verdict_reason = i18n::tf(
+                "friend.verdict_duplicate_reason",
+                &[&e.support_card_name, &e.support_lb.to_string()],
             );
             sum.duplicate_count += 1;
         } else if good_support || good_parent {
             e.verdict = "keep_useful".to_string();
-            e.verdict_label_ru = "Полезный".to_string();
+            e.verdict_label_ru = i18n::t("friend.verdict_useful");
             e.verdict_reason = if good_support && good_parent {
-                "Редкий MLB SSR (у вас нет) + хороший перент."
+                i18n::t("friend.verdict_useful_rare_both")
             } else if good_support {
-                "Полезный MLB SSR, которого у вас нет в таком LB."
+                i18n::t("friend.verdict_useful_rare_sup")
             } else {
-                "Хорошие искры перента."
-            }
-            .to_string();
+                i18n::t("friend.verdict_useful_sparks")
+            };
             sum.keep_useful += 1;
         } else {
             e.verdict = "outdated".to_string();
-            e.verdict_label_ru = "Не актуален (можно удалить)".to_string();
+            e.verdict_label_ru = i18n::t("friend.verdict_outdated");
             let mut reasons = Vec::new();
             if e.user_owns_same_or_better {
-                reasons.push("карта поддержки уже есть у вас".to_string());
+                reasons.push(i18n::t("friend.outdated_owned_sup"));
             } else if e.support_lb < 4 || e.support_rarity != "SSR" {
-                reasons.push("карта не MLB SSR".to_string());
+                reasons.push(i18n::t("friend.outdated_low_lb"));
             }
             if !good_parent {
-                reasons.push("перент слабее топ-кандидатов плана".to_string());
+                reasons.push(i18n::t("friend.outdated_weak_legacy"));
             }
             if e.days_since_login >= 60 {
-                reasons.push(format!("не заходил {} дн.", e.days_since_login));
+                reasons.push(i18n::tf("friend.outdated_inactive", &[&e.days_since_login.to_string()]));
             }
             e.verdict_reason = format!("{}.", reasons.join("; "));
             sum.outdated_count += 1;

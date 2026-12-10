@@ -1,3 +1,4 @@
+use crate::i18n;
 use libloading::{Library, Symbol};
 use std::ffi::{CStr, CString};
 use std::fs;
@@ -37,7 +38,7 @@ impl SqliteApi {
     pub fn load() -> Result<Self, String> {
         let lib = unsafe { Library::new(r"C:\Windows\System32\winsqlite3.dll") }
             .or_else(|_| unsafe { Library::new("winsqlite3.dll") })
-            .map_err(|e| format!("Не удалось загрузить winsqlite3.dll: {}", e))?;
+            .map_err(|e| i18n::tf("db.err_sqlite", &[&e.to_string()]))?;
 
         unsafe {
             let open_v2: Symbol<FnOpenV2> = lib.get(b"sqlite3_open_v2\0").map_err(|e| e.to_string())?;
@@ -160,7 +161,7 @@ impl SqliteApi {
 
 pub fn prepare_safe_copy(master_path: &Path) -> Result<PathBuf, String> {
     if !master_path.exists() {
-        return Err("master.mdb не найден".to_string());
+        return Err(i18n::t("db.err_not_found"));
     }
     let cache_path = std::env::temp_dir().join("UmaBest_master_cache.mdb");
     let src_meta = fs::metadata(master_path).map_err(|e| e.to_string())?;

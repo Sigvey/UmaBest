@@ -1,3 +1,4 @@
+use crate::i18n;
 use crate::models::DumpStatusDto;
 use chrono::{DateTime, Local};
 use std::fs;
@@ -107,7 +108,7 @@ impl UmadumpRunner {
                     .unwrap_or_default();
                 format!("{} ({} KB)", dt_str, meta.len() / 1024)
             } else {
-                "Отсутствует".to_string()
+                i18n::t("dumper.missing")
             };
             file_timestamps.push((fname.to_string(), desc));
         }
@@ -128,13 +129,13 @@ impl UmadumpRunner {
     pub fn start(&self, mode: &str, verbose: bool, metadata_path: &str) -> Result<String, String> {
         let mut g = self.inner.lock().unwrap();
         if g.is_running {
-            return Err("umadump уже запущен.".to_string());
+            return Err(i18n::t("dumper.err_running"));
         }
         if g.exe_path.is_empty() || !Path::new(&g.exe_path).is_file() {
-            return Err(format!("umadump.exe не найден: {}", g.exe_path));
+            return Err(i18n::tf("dumper.err_no_exe", &[&g.exe_path]));
         }
         if g.output_dir.is_empty() {
-            return Err("Не задана папка вывода umadump.".to_string());
+            return Err(i18n::t("dumper.err_no_dir"));
         }
         let _ = fs::create_dir_all(&g.output_dir);
 
@@ -164,11 +165,11 @@ impl UmadumpRunner {
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW);
 
-        let start_msg = format!("[UmaBest] Запуск: \"{}\" (--rerun-mode {})", g.exe_path, run_mode);
+        let start_msg = i18n::tf("dumper.log_start", &[&g.exe_path, run_mode]);
         append_log_locked(&mut g.logs, &start_msg);
-        append_log_locked(&mut g.logs, "[UmaBest] Ожидаю процесс игры (UmamusumePrettyDerby.exe)...");
+        append_log_locked(&mut g.logs, &i18n::t("dumper.log_waiting"));
 
-        let mut child = cmd.spawn().map_err(|e| format!("Не удалось запустить umadump.exe: {}", e))?;
+        let mut child = cmd.spawn().map_err(|e| i18n::tf("dumper.err_spawn", &[&e.to_string()]))?;
 
         if let Some(stdout) = child.stdout.take() {
             let arc = Arc::clone(&self.inner);
@@ -199,21 +200,21 @@ impl UmadumpRunner {
 
         g.child = Some(child);
         g.is_running = true;
-        Ok(format!("umadump запущен ({}).", run_mode))
+        Ok(i18n::tf("dumper.started", &[run_mode]))
     }
 
     pub fn stop(&self) -> Result<String, String> {
         let mut g = self.inner.lock().unwrap();
         if !g.is_running {
-            return Err("umadump не запущен.".to_string());
+            return Err(i18n::t("dumper.err_not_running"));
         }
         if let Some(mut child) = g.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
         g.is_running = false;
-        append_log_locked(&mut g.logs, "[UmaBest] Остановлено пользователем.");
-        Ok("umadump остановлен.".to_string())
+        append_log_locked(&mut g.logs, &i18n::t("dumper.log_stopped"));
+        Ok(i18n::t("dumper.stopped"))
     }
 }
 
@@ -224,7 +225,9 @@ fn poll_child_locked(g: &mut RunnerInner) {
             g.is_running = false;
             g.exit_code = code;
             g.last_run_time = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-            g.logs.push(format!("{} [UmaBest] Процесс завершён с кодом {}.", Local::now().format("%H:%M:%S"), code));
+            let tm = Local::now().format("%H:%M:%S").to_string();
+            let cd = code.to_string();
+            g.logs.push(i18n::tf("dumper.log_exited", &[&tm, &cd]));
             g.child = None;
             if code == 0 {
                 g.reload_pending = true;

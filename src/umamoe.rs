@@ -1,4 +1,5 @@
 use crate::http_native::{http_get_text, url_encode};
+use crate::i18n;
 use crate::models::*;
 use crate::parent_opt::{
     count_stars_from_tags, get_pink_distance_factor_name, get_pink_distance_group_id, get_pink_surface_factor_name,
@@ -62,20 +63,17 @@ impl UmaMoeClient {
     pub fn test_api_key(&self, api_key: &str) -> (bool, String) {
         let key = api_key.trim();
         if key.is_empty() {
-            return (
-                false,
-                "API-ключ пуст. Создайте ключ в настройках аккаунта на uma.moe.".to_string(),
-            );
+            return (false, i18n::t("umamoe.err_empty_key"));
         }
         match self.api_get("https://uma.moe/api/v3/search?search_type=inheritance&limit=1&max_follower_num=999", key) {
             Ok(resp) => {
                 if let Ok(Value::Object(d)) = serde_json::from_str::<Value>(&resp) {
                     if d.contains_key("items") {
                         let tot = d.get("total").map(|v| v.to_string()).unwrap_or_else(|| "?".to_string());
-                        return (true, format!("Подключение к uma.moe успешно! Доступно записей: {}", tot));
+                        return (true, i18n::tf("umamoe.test_ok", &[&tot]));
                     }
                 }
-                (false, "Неожиданный ответ от uma.moe.".to_string())
+                (false, i18n::t("umamoe.test_unexpected"))
             }
             Err(e) => (false, e),
         }
@@ -91,7 +89,7 @@ impl UmaMoeClient {
         let (parsed, _) = parse_search_response(master, &json);
         let mut c = parsed.into_iter().next()?;
         c.is_following_friend = true;
-        c.source_label = "Уже в друзьях (полная ветка)".to_string();
+        c.source_label = i18n::t("parent.src_friend_full");
         Some(c)
     }
 
@@ -104,10 +102,7 @@ impl UmaMoeClient {
     ) -> (Vec<UmaMoeCandidate>, String) {
         let key = api_key.trim();
         if key.is_empty() {
-            return (
-                Vec::new(),
-                "Не задан uma.moe API Key (укажите его во вкладке Настройки).".to_string(),
-            );
+            return (Vec::new(), i18n::t("umamoe.err_no_key_settings"));
         }
 
         let cat = runner.category_index;
@@ -170,9 +165,9 @@ impl UmaMoeClient {
 
         let tiers = [
             (format!("{} ≥ {}★ + {} ≥ 6★", target_pink_label, min_pink_stars, blue_label), q1),
-            (format!("{} ≥ {}★ (любые синие)", target_pink_label, min_pink_stars), q2),
+            (i18n::tf("umamoe.tier2_label", &[target_pink_label, &min_pink_stars.to_string()]), q2),
             (format!("{} ≥ 1★ + White ≥ 4", target_pink_label), q3),
-            ("Общий пул открытых перентов (Wins ≥ 6)".to_string(), q4),
+            (i18n::t("umamoe.tier4_label"), q4),
         ];
 
         let mut candidates = Vec::new();
@@ -200,12 +195,12 @@ impl UmaMoeClient {
                         if let Ok(acc_id) = c.account_id.parse::<i64>() {
                             if following_ids.contains(&acc_id) {
                                 c.is_following_friend = true;
-                                c.source_label = "Уже в друзьях (uma.moe)".to_string();
+                                c.source_label = i18n::t("parent.src_friend_umamoe");
                             } else {
-                                c.source_label = "uma.moe".to_string();
+                                c.source_label = i18n::t("parent.src_umamoe");
                             }
                         } else {
-                            c.source_label = "uma.moe".to_string();
+                            c.source_label = i18n::t("parent.src_umamoe");
                         }
                         candidates.push(c);
                         added += 1;
@@ -228,16 +223,18 @@ impl UmaMoeClient {
         }
 
         let msg = if !candidates.is_empty() {
-            format!(
-                "uma.moe: {} из {} ({})",
-                candidates.len(),
-                if matched_total.is_empty() { "?" } else { &matched_total },
-                matched_tier
+            i18n::tf(
+                "umamoe.search_ok",
+                &[
+                    &candidates.len().to_string(),
+                    if matched_total.is_empty() { "?" } else { &matched_total },
+                    &matched_tier,
+                ],
             )
         } else if !last_err.is_empty() {
-            format!("Ошибка uma.moe: {}", last_err)
+            i18n::tf("umamoe.search_err", &[&last_err])
         } else {
-            "На uma.moe проверены все 4 уровня фильтров — подходящих открытых записей (followers < 1000) не оказалось.".to_string()
+            i18n::t("umamoe.search_empty")
         };
         (candidates, msg)
     }
@@ -280,30 +277,30 @@ impl UmaMoeClient {
         let key = api_key.trim();
         if key.is_empty() {
             let msg = if friend_matches > 0 {
-                format!("У друзей: {} (для поиска новых доноров на uma.moe укажите API Key)", friend_matches)
+                i18n::tf("umamoe.borrow_friends_no_key", &[&friend_matches.to_string()])
             } else {
-                "Не задан uma.moe API Key.".to_string()
+                i18n::t("umamoe.borrow_no_key")
             };
             return (list, msg);
         }
 
         let (mut uma_rows, total_found, mut err) = self.query_support_holders(support_card_id, 4, true, key);
         let note = if !uma_rows.is_empty() {
-            format!("MLB открыты ({} из {})", uma_rows.len(), total_found)
+            i18n::tf("umamoe.borrow_mlb", &[&uma_rows.len().to_string(), &total_found])
         } else if err.is_empty() {
             let (r2, t2, e2) = self.query_support_holders(support_card_id, 3, true, key);
             err = e2;
             if !r2.is_empty() {
                 uma_rows = r2;
-                format!("LB3+ открыты ({} из {}, т.к. свободных MLB сейчас 0)", uma_rows.len(), t2)
+                i18n::tf("umamoe.borrow_lb3", &[&uma_rows.len().to_string(), &t2])
             } else if err.is_empty() {
                 let (r3, t3, e3) = self.query_support_holders(support_card_id, 4, false, key);
                 err = e3;
                 if !r3.is_empty() {
                     uma_rows = r3;
-                    format!("На uma.moe есть {} MLB доноров, но у всех забит лимит подписчиков (1000/1000)", t3)
+                    i18n::tf("umamoe.borrow_mlb_full", &[&t3])
                 } else {
-                    "Карта поддержки отсутствует в открытой базе uma.moe (игроки не выставили её в профиль)".to_string()
+                    i18n::t("umamoe.borrow_absent")
                 }
             } else {
                 String::new()
@@ -319,9 +316,9 @@ impl UmaMoeClient {
         }
 
         let status = if !err.is_empty() {
-            format!("У друзей: {} · Ошибка uma.moe: {}", friend_matches, err)
+            i18n::tf("umamoe.borrow_friends_err", &[&friend_matches.to_string(), &err])
         } else {
-            format!("У друзей: {} · uma.moe: {}", friend_matches, note)
+            i18n::tf("umamoe.borrow_friends_ok", &[&friend_matches.to_string(), &note])
         };
         (list, status)
     }
@@ -349,7 +346,7 @@ impl UmaMoeClient {
             Err(e) => return (Vec::new(), "0".to_string(), e),
         };
         let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&json) else {
-            return (Vec::new(), "0".to_string(), "Некорректный JSON от uma.moe".to_string());
+            return (Vec::new(), "0".to_string(), i18n::t("umamoe.bad_json"));
         };
         let total_str = root.get("total").map(|v| v.to_string()).unwrap_or_else(|| "0".to_string());
         let mut list = Vec::new();
@@ -395,13 +392,13 @@ impl UmaMoeClient {
                         return Ok(body);
                     }
                     if status == 401 || status == 403 {
-                        return Err(format!("Ошибка авторизации (HTTP {}). Проверьте X-API-Key на uma.moe.", status));
+                        return Err(i18n::tf("umamoe.http_auth", &[&status.to_string()]));
                     }
                     if (status == 429 || status >= 500) && attempt < 2 {
                         thread::sleep(Duration::from_millis(1200 * (attempt + 1) as u64));
                         continue;
                     }
-                    return Err(format!("Ошибка HTTP {}", status));
+                    return Err(i18n::tf("umamoe.http_err", &[&status.to_string()]));
                 }
                 Err(e) => {
                     if attempt < 2 {
@@ -412,7 +409,7 @@ impl UmaMoeClient {
                 }
             }
         }
-        Err("Превышено число попыток запроса к uma.moe".to_string())
+        Err(i18n::t("umamoe.retry_exceeded"))
     }
 }
 
