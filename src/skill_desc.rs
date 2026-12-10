@@ -474,11 +474,13 @@ fn translate_token(t: &str) -> String {
 pub fn populate_skill_item(item: &mut RecommendedSkillItem, sk: Option<&MasterSkill>, ev: Option<&SkillEvaluation>) {
     if let Some(skill) = sk {
         item.icon_id = skill.icon_id;
+        item.group_id = skill.group_id;
         item.skill_type_label = get_skill_type_label(skill);
         item.effects_text = format_effects(skill);
         item.conditions_text = format_conditions(skill);
     } else {
         item.icon_id = 0;
+        item.group_id = 0;
         item.skill_type_label = i18n::t("skill_type.generic");
         item.effects_text = i18n::t("skill_desc.no_effect_data");
         item.conditions_text = i18n::t("skill_desc.no_strict_cond");
@@ -489,11 +491,19 @@ pub fn populate_skill_item(item: &mut RecommendedSkillItem, sk: Option<&MasterSk
         item.condition_pct = (e.condition_prob * 100.0).round() as i32;
         item.wit_pct = (e.wit_prob * 100.0).round() as i32;
         item.no_wit_check = e.is_native_unique || e.is_green_passive;
+        item.base_sp_cost = e.base_sp_cost;
+        item.total_sp_cost = e.total_sp_cost;
+        item.hint_lv3_sp_cost = e.hint_lv3_sp_cost;
+        item.tt_per_100_sp = e.tt_per_100_sp.round() as i32;
+        item.value_tier = e.value_tier.to_string();
+        item.compat_note = e.compat_note.clone();
+        item.is_sp_trap = e.is_sp_trap;
     } else {
         item.base_trigger_pts = 500;
         item.condition_pct = 80;
         item.wit_pct = 90;
         item.no_wit_check = false;
+        item.value_tier = "B".to_string();
     }
 
     let wit_note = if item.no_wit_check {

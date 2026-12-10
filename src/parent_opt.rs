@@ -74,7 +74,9 @@ pub fn build_parent_plan(
             + v.lineage_blue_stars.get("Power").copied().unwrap_or(0)
             + v.lineage_blue_stars.get("Wit").copied().unwrap_or(0);
 
-        let mut sc = (aff as f64) * 0.8 + (blue_stars as f64) * 9.0 + (spd_sta_pow as f64) * 3.5 + (v.white_stars_total as f64) * 1.4;
+        let white_quality = white_factor_quality_for_veteran(v, cat_index, style_id);
+
+        let mut sc = (aff as f64) * 0.8 + (blue_stars as f64) * 9.0 + (spd_sta_pow as f64) * 3.5 + white_quality;
         if need_surf_stars > 0 {
             sc += (need_surf_stars.min(surf_stars) as f64) * 28.0;
         } else {
@@ -160,8 +162,9 @@ pub fn build_parent_plan(
             c.target_pink_stars = if need_surf_stars > 0 { c_surf } else { 0 } + c_dist;
             c.combined_pink_stars = p1_surf + c_surf + p1_dist + c_dist;
 
+            let c_white_qual = white_tags_quality(&c.white_tags, c.white_count, cat_index, style_id);
             let mut cs = (comb_aff as f64) * 1.1
-                + (c.white_count as f64) * 6.0
+                + c_white_qual * 4.2
                 + (c.win_count as f64) * 2.5
                 + (c_blue as f64) * 14.0
                 + (c_dist as f64) * 18.0;
@@ -383,4 +386,69 @@ pub fn count_stars_from_tags(tags: &[String]) -> i32 {
         }
     }
     total
+}
+
+fn white_tag_relevance(tag_lower: &str, cat_index: usize, style_id: i32) -> f64 {
+    if tag_lower.contains("ura")
+        || tag_lower.contains("unity")
+        || tag_lower.contains("grand")
+        || tag_lower.contains("aoharu")
+        || tag_lower.contains("mant")
+        || tag_lower.contains("masters")
+        || tag_lower.contains("trackblazer")
+        || tag_lower.contains("corner")
+        || tag_lower.contains("straightaway")
+        || tag_lower.contains("focus")
+        || tag_lower.contains("concentration")
+        || tag_lower.contains("tail held")
+        || tag_lower.contains("ramp up")
+    {
+        return 1.35;
+    }
+    if style_id == 1 && tag_lower.contains("groundwork") {
+        return 1.5;
+    }
+    let wrong_dist = (cat_index != 0 && tag_lower.contains("sprint"))
+        || (cat_index != 1 && cat_index != 4 && tag_lower.contains("mile"))
+        || (cat_index != 2 && tag_lower.contains("medium"))
+        || (cat_index != 3 && tag_lower.contains("long"));
+    let wrong_style = (style_id != 1 && tag_lower.contains("front runner"))
+        || (style_id != 2 && tag_lower.contains("pace chaser"))
+        || (style_id != 3 && tag_lower.contains("late surger"))
+        || (style_id != 4 && tag_lower.contains("end closer"));
+    if wrong_dist || wrong_style {
+        0.25
+    } else {
+        1.0
+    }
+}
+
+fn white_factor_quality_for_veteran(v: &TrainedChara, cat_index: usize, style_id: i32) -> f64 {
+    let mut q = 0.0;
+    for f in &v.factors {
+        if f.factor_type >= 4 {
+            let rel = white_tag_relevance(&f.name.to_lowercase(), cat_index, style_id);
+            q += (f.stars as f64) * 1.4 * rel;
+        }
+    }
+    if q == 0.0 {
+        (v.white_stars_total as f64) * 1.2
+    } else {
+        q
+    }
+}
+
+fn white_tags_quality(tags: &[String], white_count: i32, cat_index: usize, style_id: i32) -> f64 {
+    if tags.is_empty() {
+        return white_count as f64;
+    }
+    let mut weighted = 0.0;
+    for t in tags {
+        let low = t.to_lowercase();
+        let rel = white_tag_relevance(&low, cat_index, style_id);
+        let stars = count_stars_from_tags(std::slice::from_ref(t)).max(1) as f64;
+        weighted += rel * (0.7 + stars * 0.25);
+    }
+    let rem = (white_count - tags.len() as i32).max(0) as f64;
+    weighted + rem * 0.85
 }

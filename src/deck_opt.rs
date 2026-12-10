@@ -1,14 +1,26 @@
 use crate::i18n;
 use crate::master_db::compute_support_effects;
 use crate::models::*;
+use crate::score_engine::{compute_runner_score, estimate_runner_rank_score};
 use crate::skill_desc::populate_skill_item;
-use crate::skill_eval::evaluate_skill_default;
+use crate::skill_eval::{evaluate_skill_default, SkillEvaluation};
+use crate::training_sim::{simulate_career, SimCard};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Clone)]
+pub struct PreparedSupportCard {
+    pub entry: DeckCardEntry,
+    pub sim: SimCard,
+    pub intrinsic_power: f64,
+    pub compat_skills: Vec<SkillEvaluation>,
+    pub recovery_power: f64,
+    pub is_scen_link: bool,
+}
 
 #[derive(Clone, Default)]
 pub struct BaseDeckPool {
-    pub owned: Vec<DeckCardEntry>,
-    pub borrow: Vec<DeckCardEntry>,
+    pub owned: Vec<PreparedSupportCard>,
+    pub borrow: Vec<PreparedSupportCard>,
 }
 
 pub struct SupportDeckOptimizer<'a> {
@@ -34,15 +46,18 @@ impl<'a> SupportDeckOptimizer<'a> {
         }
     }
 
-    pub fn build_best_deck(
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_best_deck_with_mode(
         &self,
         trainee: Option<&MasterCard>,
+        trainee_rarity: i32,
         account: &AccountData,
         cat_index: usize,
         style_id: i32,
         scen: Option<&MasterScenario>,
         pool_cache: Option<&mut HashMap<i64, BaseDeckPool>>,
         populate_skills: bool,
+        thorough: bool,
     ) -> SupportDeckPlan {
         let resolved_scen = scen.or_else(|| self.master.get_scenario(self.master.latest_scenario_id));
         let sid = resolved_scen.map(|s| s.scenario_id).unwrap_or(5);
@@ -78,59 +93,114 @@ impl<'a> SupportDeckOptimizer<'a> {
         };
 
         let trainee_chara = trainee.map(|t| t.chara_id).unwrap_or(0);
+        let owned_shortlist = build_equal_footing_owned_shortlist(&base_pool_ref.owned, trainee_chara, cat_index);
+        let borrow_shortlist = build_equal_footing_borrow_shortlist(&base_pool_ref.borrow, trainee_chara, if thorough { 3 } else { 2 });
 
-        let mut owned_scored: Vec<DeckCardEntry> = base_pool_ref
-            .owned
-            .iter()
-            .filter(|b| b.chara_id != trainee_chara)
-            .map(|b| clone_with_delta(b, compute_trainee_delta(&b.type_name, trainee, cat_index)))
-            .collect();
-        owned_scored.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let trainee_skill_evals = collect_trainee_compat_skills(self.master, trainee, cat_index, style_id);
+        let default_blue_sparks = default_sparks_for_cat(cat_index);
 
-        let mut borrow_scored: Vec<DeckCardEntry> = base_pool_ref
-            .borrow
-            .iter()
-            .filter(|b| b.chara_id != trainee_chara)
-            .map(|b| clone_with_delta(b, compute_trainee_delta(&b.type_name, trainee, cat_index)))
-            .collect();
-        borrow_scored.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut global_best_obj = f64::NEG_INFINITY;
+        let mut global_best_owned: Vec<usize> = Vec::new();
+        let mut global_best_borrow: Option<usize> = None;
 
-        let quotas = get_quotas(cat_index);
-
-        let mut best_total = -1.0;
-        let mut best_six: Option<Vec<DeckCardEntry>> = None;
-        let mut best_borrow: Option<DeckCardEntry> = None;
-
-        let borrow_cands = borrow_scored.len().min(10);
-        if borrow_cands == 0 {
-            best_six = Some(select_cards_respecting_quotas(&owned_scored, &quotas, None, 6));
-        } else {
-            for cand_borrow in borrow_scored.iter().take(borrow_cands) {
-                let mut rem = quotas.clone();
-                let bt = normalize_bucket(&cand_borrow.type_name, cat_index);
-                if let Some(q) = rem.get_mut(bt) {
-                    if *q > 0 {
-                        *q -= 1;
-                    } else {
-                        continue;
-                    }
-                } else {
+        if borrow_shortlist.is_empty() {
+            let seeds = generate_diverse_seeds(&owned_shortlist, None, cat_index);
+            for seed in seeds {
+                if seed.len() < 5 {
                     continue;
                 }
-                let picked_owned = select_cards_respecting_quotas(&owned_scored, &rem, Some(cand_borrow), 5);
-                let mut sum = cand_borrow.score + picked_owned.iter().map(|c| c.score).sum::<f64>();
-                sum += evaluate_deck_synergy(&picked_owned, Some(cand_borrow), cat_index, resolved_scen);
-                if sum > best_total {
-                    best_total = sum;
-                    best_borrow = Some(cand_borrow.clone());
-                    let mut combined = picked_owned;
-                    combined.push(cand_borrow.clone());
-                    best_six = Some(combined);
+                let (deck_idx, obj) = self.optimize_deck_from_seed(
+                    seed,
+                    &owned_shortlist,
+                    None,
+                    trainee,
+                    trainee_rarity,
+                    default_blue_sparks,
+                    cat_index,
+                    style_id,
+                    resolved_scen,
+                    &trainee_skill_evals,
+                    thorough,
+                );
+                if obj > global_best_obj {
+                    global_best_obj = obj;
+                    global_best_owned = deck_idx;
+                    global_best_borrow = None;
+                }
+            }
+        } else {
+            for &b_idx in &borrow_shortlist {
+                let b_card = &base_pool_ref.borrow[b_idx];
+                let seeds = generate_diverse_seeds(&owned_shortlist, Some(b_card), cat_index);
+                let mut best_for_borrow: Option<(Vec<usize>, f64)> = None;
+                for seed in seeds {
+                    if seed.len() < 5 {
+                        continue;
+                    }
+                    let (deck_idx, obj) = self.optimize_deck_from_seed(
+                        seed,
+                        &owned_shortlist,
+                        Some(b_card),
+                        trainee,
+                        trainee_rarity,
+                        default_blue_sparks,
+                        cat_index,
+                        style_id,
+                        resolved_scen,
+                        &trainee_skill_evals,
+                        false,
+                    );
+                    if best_for_borrow.as_ref().is_none_or(|b| obj > b.1) {
+                        best_for_borrow = Some((deck_idx, obj));
+                    }
+                }
+                if let Some((mut deck_idx, mut obj)) = best_for_borrow {
+                    if thorough {
+                        (deck_idx, obj) = self.run_2swap(
+                            deck_idx,
+                            obj,
+                            &owned_shortlist,
+                            Some(b_card),
+                            trainee,
+                            trainee_rarity,
+                            default_blue_sparks,
+                            cat_index,
+                            style_id,
+                            resolved_scen,
+                            &trainee_skill_evals,
+                        );
+                    }
+                    if obj > global_best_obj {
+                        global_best_obj = obj;
+                        global_best_owned = deck_idx;
+                        global_best_borrow = Some(b_idx);
+                    }
                 }
             }
         }
 
-        let mut best_six = best_six.unwrap_or_else(|| select_cards_respecting_quotas(&owned_scored, &quotas, None, 6));
+        let mut best_six: Vec<DeckCardEntry> = global_best_owned
+            .iter()
+            .map(|&i| owned_shortlist[i].entry.clone())
+            .collect();
+        let best_borrow_entry = global_best_borrow.map(|bi| base_pool_ref.borrow[bi].entry.clone());
+        if let Some(bb) = &best_borrow_entry {
+            best_six.push(bb.clone());
+        }
+
+        // Fallback if account has fewer than 5 unique owned supports
+        if best_six.len() < 6 {
+            let mut used_ids: HashSet<i32> = best_six.iter().map(|c| c.support_card_id).collect();
+            for p in &base_pool_ref.owned {
+                if best_six.len() >= 6 {
+                    break;
+                }
+                if used_ids.insert(p.entry.support_card_id) {
+                    best_six.push(p.entry.clone());
+                }
+            }
+        }
+
         best_six.sort_by(|a, b| {
             if a.is_borrow != b.is_borrow {
                 a.is_borrow.cmp(&b.is_borrow)
@@ -168,24 +238,20 @@ impl<'a> SupportDeckOptimizer<'a> {
             if !c.is_borrow {
                 owned_cnt += 1;
             }
-            let key = c.type_name.as_str();
-            let val = counts.get(key).copied().unwrap_or(0) + 1;
-            counts.insert(
-                match key {
-                    "Speed" => "Speed",
-                    "Stamina" => "Stamina",
-                    "Power" => "Power",
-                    "Wit" => "Wit",
-                    "Pal" => "Pal",
-                    "Group" => "Group",
-                    "Guts" => "Guts",
-                    _ => "Other",
-                },
-                val,
-            );
+            let key = match c.type_name.as_str() {
+                "Speed" => "Speed",
+                "Stamina" => "Stamina",
+                "Power" => "Power",
+                "Wit" => "Wit",
+                "Pal" => "Pal",
+                "Group" => "Group",
+                "Guts" => "Guts",
+                _ => "Other",
+            };
+            *counts.entry(key).or_insert(0) += 1;
         }
 
-        let pat: Vec<String> = ["Speed", "Stamina", "Power", "Wit", "Pal", "Group", "Guts"]
+        let pat: Vec<String> = ["Speed", "Stamina", "Power", "Guts", "Wit", "Pal", "Group"]
             .iter()
             .filter_map(|&k| counts.get(k).filter(|&&v| v > 0).map(|v| format!("{} {}", v, k)))
             .collect();
@@ -202,13 +268,281 @@ impl<'a> SupportDeckOptimizer<'a> {
         }
 
         plan.cards = best_six;
-        plan.borrow_card = best_borrow;
+        plan.borrow_card = best_borrow_entry;
         plan.total_race_bonus = total_rb;
         plan.owned_count = owned_cnt;
         plan.deck_score = (total_score * 10.0).round() / 10.0;
         plan.deck_pattern = pat.join(" / ");
         plan.scenario_bonus_summary = bonus_notes.join(" · ");
         plan
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn optimize_deck_from_seed(
+        &self,
+        mut cur: Vec<usize>,
+        owned: &[&PreparedSupportCard],
+        borrow: Option<&PreparedSupportCard>,
+        trainee: Option<&MasterCard>,
+        trainee_rarity: i32,
+        blue_sparks: [f64; 5],
+        cat_index: usize,
+        style_id: i32,
+        scen: Option<&MasterScenario>,
+        trainee_skills: &[SkillEvaluation],
+        do_2swap: bool,
+    ) -> (Vec<usize>, f64) {
+        let mut cur_obj = self.evaluate_deck_objective(&cur, owned, borrow, trainee, trainee_rarity, blue_sparks, cat_index, style_id, scen, trainee_skills);
+        let trainee_chara = trainee.map(|t| t.chara_id).unwrap_or(0);
+        let borrow_chara = borrow.map(|b| b.entry.chara_id).unwrap_or(0);
+
+        for _pass in 0..4 {
+            let mut improved = false;
+            for pos in 0..cur.len() {
+                let orig_idx = cur[pos];
+                let mut best_swap = orig_idx;
+                let mut best_swap_obj = cur_obj;
+
+                for (cand_idx, cand) in owned.iter().enumerate() {
+                    if cur.contains(&cand_idx) {
+                        continue;
+                    }
+                    let cid = cand.entry.chara_id;
+                    if cid > 0 && (cid == trainee_chara || cid == borrow_chara) {
+                        continue;
+                    }
+                    if cid > 0
+                        && cur
+                            .iter()
+                            .enumerate()
+                            .any(|(k, &oi)| k != pos && owned[oi].entry.chara_id == cid)
+                    {
+                        continue;
+                    }
+                    cur[pos] = cand_idx;
+                    let obj = self.evaluate_deck_objective(&cur, owned, borrow, trainee, trainee_rarity, blue_sparks, cat_index, style_id, scen, trainee_skills);
+                    if obj > best_swap_obj + 2.0 {
+                        best_swap_obj = obj;
+                        best_swap = cand_idx;
+                    }
+                }
+                cur[pos] = best_swap;
+                if best_swap != orig_idx {
+                    cur_obj = best_swap_obj;
+                    improved = true;
+                }
+            }
+            if !improved {
+                break;
+            }
+        }
+
+        if do_2swap {
+            (cur, cur_obj) = self.run_2swap(cur, cur_obj, owned, borrow, trainee, trainee_rarity, blue_sparks, cat_index, style_id, scen, trainee_skills);
+        }
+
+        (cur, cur_obj)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_2swap(
+        &self,
+        mut cur: Vec<usize>,
+        mut cur_obj: f64,
+        owned: &[&PreparedSupportCard],
+        borrow: Option<&PreparedSupportCard>,
+        trainee: Option<&MasterCard>,
+        trainee_rarity: i32,
+        blue_sparks: [f64; 5],
+        cat_index: usize,
+        style_id: i32,
+        scen: Option<&MasterScenario>,
+        trainee_skills: &[SkillEvaluation],
+    ) -> (Vec<usize>, f64) {
+        if cur.len() < 5 || owned.len() < 7 {
+            return (cur, cur_obj);
+        }
+        let trainee_chara = trainee.map(|t| t.chara_id).unwrap_or(0);
+        let borrow_chara = borrow.map(|b| b.entry.chara_id).unwrap_or(0);
+
+        // Candidate pairs from unused shortlist cards (especially same-type pairs for rainbow synergy!)
+        let mut unused: Vec<usize> = (0..owned.len()).filter(|i| !cur.contains(i)).collect();
+        unused.sort_by(|&a, &b| owned[b].intrinsic_power.total_cmp(&owned[a].intrinsic_power));
+        unused.truncate(12);
+
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        for i in 0..unused.len() {
+            for j in (i + 1)..unused.len() {
+                let ui = unused[i];
+                let uj = unused[j];
+                let ci = owned[ui].entry.chara_id;
+                let cj = owned[uj].entry.chara_id;
+                if ci > 0 && ci == cj {
+                    continue;
+                }
+                // Include all same-type pairs (Guts+Guts, Speed+Speed, Wit+Wit, etc.) + top mixed pairs
+                if owned[ui].sim.type_idx == owned[uj].sim.type_idx || pairs.len() < 28 {
+                    pairs.push((ui, uj));
+                }
+            }
+        }
+        pairs.truncate(36);
+
+        for p1 in 0..cur.len() {
+            for p2 in (p1 + 1)..cur.len() {
+                let orig1 = cur[p1];
+                let orig2 = cur[p2];
+                for &(n1, n2) in &pairs {
+                    let c1 = owned[n1].entry.chara_id;
+                    let c2 = owned[n2].entry.chara_id;
+                    if (c1 > 0 && (c1 == trainee_chara || c1 == borrow_chara))
+                        || (c2 > 0 && (c2 == trainee_chara || c2 == borrow_chara))
+                    {
+                        continue;
+                    }
+                    let conflict = cur.iter().enumerate().any(|(k, &oi)| {
+                        k != p1 && k != p2 && owned[oi].entry.chara_id > 0 && (owned[oi].entry.chara_id == c1 || owned[oi].entry.chara_id == c2)
+                    });
+                    if conflict {
+                        continue;
+                    }
+                    cur[p1] = n1;
+                    cur[p2] = n2;
+                    let obj = self.evaluate_deck_objective(&cur, owned, borrow, trainee, trainee_rarity, blue_sparks, cat_index, style_id, scen, trainee_skills);
+                    if obj > cur_obj + 8.0 {
+                        cur_obj = obj;
+                        return self.run_2swap(cur, cur_obj, owned, borrow, trainee, trainee_rarity, blue_sparks, cat_index, style_id, scen, trainee_skills);
+                    }
+                }
+                cur[p1] = orig1;
+                cur[p2] = orig2;
+            }
+        }
+        (cur, cur_obj)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn evaluate_deck_objective(
+        &self,
+        owned_idx: &[usize],
+        owned: &[&PreparedSupportCard],
+        borrow: Option<&PreparedSupportCard>,
+        trainee: Option<&MasterCard>,
+        trainee_rarity: i32,
+        blue_sparks: [f64; 5],
+        cat_index: usize,
+        style_id: i32,
+        scen: Option<&MasterScenario>,
+        trainee_skills: &[SkillEvaluation],
+    ) -> f64 {
+        let mut sim_cards: Vec<SimCard> = Vec::with_capacity(6);
+        let mut rec_power = 0.0;
+        let mut scen_link_bonus = 0.0;
+        for &i in owned_idx {
+            let p = owned[i];
+            sim_cards.push(p.sim);
+            rec_power += p.recovery_power;
+            if p.is_scen_link {
+                scen_link_bonus += 45.0;
+            }
+        }
+        if let Some(b) = borrow {
+            sim_cards.push(b.sim);
+            rec_power += b.recovery_power;
+            if b.is_scen_link {
+                scen_link_bonus += 45.0;
+            }
+        }
+
+        let sim_res = simulate_career(&sim_cards, trainee, trainee_rarity, blue_sparks, cat_index, scen, rec_power);
+
+        // Fast SP-knapsack over compatible skills of these 6 cards + trainee skills
+        let hint_disc = if sim_res.avg_hint_levels >= 3.5 {
+            0.70
+        } else if sim_res.avg_hint_levels >= 2.0 {
+            0.78
+        } else {
+            0.86
+        };
+        let mut skill_cands: Vec<&SkillEvaluation> = Vec::with_capacity(48);
+        for se in trainee_skills {
+            skill_cands.push(se);
+        }
+        for &i in owned_idx {
+            for se in &owned[i].compat_skills {
+                skill_cands.push(se);
+            }
+        }
+        if let Some(b) = borrow {
+            for se in &b.compat_skills {
+                skill_cands.push(se);
+            }
+        }
+        skill_cands.sort_by(|a, b| b.tt_per_100_sp.total_cmp(&a.tt_per_100_sp));
+
+        let mut chosen_evals: Vec<SkillEvaluation> = Vec::with_capacity(20);
+        let mut seen_ids: HashSet<i32> = HashSet::new();
+        let mut spent = 0_i32;
+        for se in skill_cands {
+            if !seen_ids.insert(se.skill_id) {
+                continue;
+            }
+            if se.is_native_unique {
+                chosen_evals.push(se.clone());
+                continue;
+            }
+            if se.is_sp_trap {
+                continue;
+            }
+            let cost = ((se.total_sp_cost.max(100) as f64) * hint_disc).round() as i32;
+            if spent + cost > sim_res.sp_budget {
+                continue;
+            }
+            spent += cost;
+            chosen_evals.push(se.clone());
+        }
+
+        let has_conc = chosen_evals.iter().any(|e| e.is_concentration);
+        let (surf_apt, dist_apt, st_apt) = if let Some(mc) = trainee {
+            (
+                mc.get_surface_aptitude(cat_index).max(7),
+                mc.get_distance_aptitude(cat_index).max(7),
+                mc.get_style_aptitude(style_id).max(7),
+            )
+        } else {
+            (7, 7, 7)
+        };
+
+        let bd = compute_runner_score(
+            cat_index,
+            style_id,
+            surf_apt,
+            dist_apt,
+            st_apt,
+            sim_res.stats[0],
+            sim_res.stats[1],
+            sim_res.stats[2],
+            sim_res.stats[3],
+            sim_res.stats[4],
+            &chosen_evals,
+            has_conc,
+            false,
+            false,
+            1.0,
+            0.0,
+            0.0,
+        );
+
+        let mut stat_map = HashMap::new();
+        stat_map.insert("Speed".into(), sim_res.stats[0]);
+        stat_map.insert("Stamina".into(), sim_res.stats[1]);
+        stat_map.insert("Power".into(), sim_res.stats[2]);
+        stat_map.insert("Guts".into(), sim_res.stats[3]);
+        stat_map.insert("Wit".into(), sim_res.stats[4]);
+        let rank_score = estimate_runner_rank_score(self.master, &stat_map, &chosen_evals, trainee_rarity, trainee_rarity.max(3));
+
+        let friend_nudge = if borrow.is_some_and(|b| b.entry.borrow_in_friends) { 60.0 } else { 0.0 };
+        bd.base_total_pts + (rank_score as f64) * 0.08 + scen_link_bonus + friend_nudge
     }
 
     fn build_base_pool(
@@ -221,8 +555,8 @@ impl<'a> SupportDeckOptimizer<'a> {
         let mut pool = BaseDeckPool::default();
         for osc in &account.owned_supports {
             let eval_lv = osc.level.max(osc.max_level);
-            let entry = self.score_card(&osc.master, &osc.stats, osc.limit_break, eval_lv, false, cat_index, style_id, scen);
-            pool.owned.push(entry);
+            let p = self.prepare_card(&osc.master, &osc.stats, osc.limit_break, eval_lv, false, cat_index, style_id, scen);
+            pool.owned.push(p);
         }
         for &msc in &self.borrow_pool {
             if let Some(owned) = account.owned_support_by_id.get(&msc.support_card_id) {
@@ -231,18 +565,15 @@ impl<'a> SupportDeckOptimizer<'a> {
                 }
             }
             let mlb_stats = self.borrow_mlb_stats.get(&msc.support_card_id).unwrap();
-            let mut entry = self.score_card(msc, mlb_stats, 4, 50, true, cat_index, style_id, scen);
-            attach_borrow_friends(&mut entry, account);
-            if entry.borrow_in_friends {
-                entry.score = ((entry.score + 3.5) * 10.0).round() / 10.0;
-            }
-            pool.borrow.push(entry);
+            let mut p = self.prepare_card(msc, mlb_stats, 4, 50, true, cat_index, style_id, scen);
+            attach_borrow_friends(&mut p.entry, account);
+            pool.borrow.push(p);
         }
         pool
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn score_card(
+    fn prepare_card(
         &self,
         msc: &MasterSupportCard,
         s: &ComputedSupportStats,
@@ -252,120 +583,91 @@ impl<'a> SupportDeckOptimizer<'a> {
         cat_index: usize,
         style_id: i32,
         scen: Option<&MasterScenario>,
-    ) -> DeckCardEntry {
+    ) -> PreparedSupportCard {
         let sid = scen.map(|x| x.scenario_id).unwrap_or(5);
         let tn = msc.type_name();
-        let mut score = 0.0;
-
-        let w_friend = if sid == 5 { 0.82 } else { 0.72 };
-        let w_te = if sid == 5 { 1.65 } else { 1.55 };
-        let w_spec = if sid == 5 { 0.42 } else { 0.38 };
-        let w_rb = if sid == 4 { 2.80 } else { 0.85 };
-        let w_sp = if sid == 3 { 20.0 } else { 16.0 };
-        let w_hint = if sid == 3 { 5.5 } else { 4.5 };
-
-        score += s.friendship_bonus * w_friend;
-        score += s.training_eff * w_te;
-        score += s.mood_effect * 0.35;
-        score += s.specialty_priority * w_spec;
-        score += s.initial_friendship * 0.30;
-        score += s.race_bonus * w_rb;
-        score += s.skill_point_bonus * w_sp;
-        score += s.hint_levels * w_hint + s.hint_freq * 0.16;
-
-        let w_spd = 10.5;
-        let w_sta = if cat_index == 3 { 11.5 } else if cat_index == 2 { 7.5 } else { 1.5 };
-        let w_pow = if cat_index == 0 || cat_index == 1 || cat_index == 4 { 8.0 } else { 4.5 };
-        let w_gut = 2.0;
-        let w_wit = 10.5;
-        score += s.speed_bonus * w_spd
-            + s.stamina_bonus * w_sta
-            + s.power_bonus * w_pow
-            + s.guts_bonus * w_gut
-            + s.wit_bonus * w_wit;
-
-        match tn {
-            "Speed" => score += if sid == 3 { 32.0 } else { 28.0 },
-            "Wit" => score += if cat_index == 3 { 16.0 } else if sid == 3 { 29.0 } else { 25.0 },
-            "Stamina" => score += if cat_index == 3 { 32.0 } else if cat_index == 2 { 20.0 } else { -8.0 },
-            "Power" => score += if cat_index == 0 || cat_index == 1 || cat_index == 4 { 18.0 } else { 6.0 },
-            "Guts" => score += if sid == 5 { 7.0 } else { 3.0 },
-            "Pal" | "Group" => score += 20.0 + (lb as f64) * 4.0,
-            _ => {}
-        }
-
-        let mut scen_note = String::new();
         let sc_id = msc.support_card_id;
-        if sid == 5 {
-            if sc_id == 30137 {
-                score += 55.0 + (lb as f64) * 5.0;
-                scen_note = i18n::t("deck.link_gm");
-            } else if matches!(sc_id, 30052 | 10083 | 30036 | 10060 | 30021 | 10021 | 20021 | 10022) {
-                score -= 18.0;
-            }
-        } else if sid == 3 {
-            if sc_id == 30052 {
-                score += 52.0 + (lb as f64) * 5.0;
-                scen_note = i18n::t("deck.link_gc");
-            } else if sc_id == 10083 {
-                score += 28.0;
-                scen_note = i18n::t("deck.link_gc_r");
-            } else if matches!(sc_id, 30137 | 30036 | 10060 | 30021 | 10021 | 20021 | 10022) {
-                score -= 18.0;
-            }
-            if let Some(sc) = scen {
-                if sc.link_chara_ids.contains(&msc.chara_id) {
-                    score += 9.0;
-                    if scen_note.is_empty() {
-                        scen_note = i18n::t("deck.link_gc_chara");
+
+        // Scenario link detection (no arbitrary cross-type bias!)
+        let mut scen_note = String::new();
+        let mut is_scen_link = false;
+        if let Some(sc) = scen {
+            if sc.link_support_card_ids.contains(&sc_id) {
+                is_scen_link = true;
+                scen_note = match sid {
+                    5 => i18n::t("deck.link_gm"),
+                    3 => {
+                        if sc_id == 30052 {
+                            i18n::t("deck.link_gc")
+                        } else {
+                            i18n::t("deck.link_gc_r")
+                        }
                     }
+                    2 => {
+                        if sc_id == 30036 {
+                            i18n::t("deck.link_uc")
+                        } else {
+                            i18n::t("deck.link_uc_r")
+                        }
+                    }
+                    _ => i18n::t("deck.link_ura"),
+                };
+            } else if sc.link_chara_ids.contains(&msc.chara_id) {
+                is_scen_link = true;
+                if sid == 3 {
+                    scen_note = i18n::t("deck.link_gc_chara");
+                } else if sid == 2 {
+                    scen_note = i18n::t("deck.link_uc_chara");
                 }
             }
-        } else if sid == 4 {
-            if tn == "Pal" || tn == "Group" {
-                score -= 25.0;
-            } else if s.race_bonus >= 10.0 {
-                scen_note = format!("Race Bonus +{}% (Trackblazer)", s.race_bonus as i32);
-            }
-        } else if sid == 2 {
-            if sc_id == 30036 {
-                score += 45.0 + (lb as f64) * 4.0;
-                scen_note = i18n::t("deck.link_uc");
-            } else if sc_id == 10060 {
-                score += 22.0;
-                scen_note = i18n::t("deck.link_uc_r");
-            } else if matches!(sc_id, 30137 | 30052 | 10083) {
-                score -= 16.0;
-            }
-            if let Some(sc) = scen {
-                if sc.link_chara_ids.contains(&msc.chara_id) {
-                    score += 6.5;
-                    if scen_note.is_empty() {
-                        scen_note = i18n::t("deck.link_uc_chara");
-                    }
-                }
-            }
-        } else if sc_id == 30021 || sc_id == 20021 {
-            score += 35.0 + (lb as f64) * 3.0;
-            scen_note = i18n::t("deck.link_ura");
-        } else if matches!(sc_id, 30137 | 30052 | 10083 | 30036) {
-            score -= 14.0;
+        }
+        if sid == 4 && s.race_bonus >= 10.0 && scen_note.is_empty() {
+            scen_note = format!("Race Bonus +{}% (Trackblazer)", s.race_bonus as i32);
         }
 
-        let mut skill_bonus = 0.0;
+        // Precompute compatible skill list and value purely from GameTora events + master.mdb hints
+        let mut compat_skills: Vec<SkillEvaluation> = Vec::new();
         let mut seen = HashSet::new();
+        let mut skill_val = 0.0;
+        let mut rec_power = 0.0;
         for &sk_id in msc.event_skill_ids.iter().chain(msc.hint_skill_ids.iter()) {
             if !seen.insert(sk_id) {
                 continue;
             }
             let ev = evaluate_skill_default(self.master, sk_id, cat_index, style_id);
-            if !ev.is_compatible {
+            if !ev.is_compatible || ev.is_sp_trap {
                 continue;
             }
-            let mult = if msc.event_skill_ids.contains(&sk_id) { 0.022 } else { 0.008 };
-            skill_bonus += ev.expected_tt_score * mult;
+            let is_evt = msc.event_skill_ids.contains(&sk_id);
+            let w = if is_evt {
+                if ev.is_gold_or_evolved { 0.018 } else { 0.008 }
+            } else {
+                0.007
+            };
+            skill_val += ev.expected_tt_score * w * (ev.tt_per_100_sp / 300.0).clamp(0.75, 1.35);
+            if ev.is_recovery {
+                rec_power += if ev.is_gold_or_evolved { 140.0 } else { 55.0 };
+            }
+            compat_skills.push(ev);
         }
-        score += skill_bonus.min(42.0) + msc.curated_meta_bonus;
+
+        // Intrinsic first-principles card score (equal across types!)
+        let stat_bonus_sum = s.speed_bonus + s.stamina_bonus + s.power_bonus + s.guts_bonus + s.wit_bonus;
+        let intrinsic_power = s.friendship_bonus * 0.85
+            + s.training_eff * 1.65
+            + s.mood_effect * 0.35
+            + s.specialty_priority * 0.42
+            + s.initial_friendship * 0.32
+            + s.race_bonus * (if sid == 4 { 2.8 } else { 0.85 })
+            + s.skill_point_bonus * 16.0
+            + s.hint_levels * 4.5
+            + s.hint_freq * 0.16
+            + stat_bonus_sum * 9.5
+            + (s.init_speed + s.init_stamina + s.init_power + s.init_guts + s.init_wit) * 0.18
+            + s.energy_cost_red * 1.2
+            + s.wit_friend_recovery * 3.0
+            + if is_scen_link { 32.0 + (lb as f64) * 3.0 } else { 0.0 }
+            + skill_val.min(45.0);
 
         let mut stat_bonuses = Vec::new();
         if s.speed_bonus > 0.0 { stat_bonuses.push(format!("Spd +{}", s.speed_bonus as i32)); }
@@ -387,7 +689,8 @@ impl<'a> SupportDeckOptimizer<'a> {
             )
         };
 
-        DeckCardEntry {
+        let init_stats_sum = (s.init_speed + s.init_stamina + s.init_power + s.init_guts + s.init_wit).round() as i32;
+        let entry = DeckCardEntry {
             support_card_id: msc.support_card_id,
             chara_id: msc.chara_id,
             name: msc.full_name.clone(),
@@ -396,7 +699,7 @@ impl<'a> SupportDeckOptimizer<'a> {
             limit_break: lb,
             level,
             is_borrow,
-            score: (score * 10.0).round() / 10.0,
+            score: (intrinsic_power * 10.0).round() / 10.0,
             friendship_bonus: s.friendship_bonus as i32,
             training_eff: s.training_eff as i32,
             mood_effect: s.mood_effect as i32,
@@ -404,10 +707,31 @@ impl<'a> SupportDeckOptimizer<'a> {
             race_bonus: s.race_bonus as i32,
             skill_point_bonus: s.skill_point_bonus as i32,
             hint_levels: s.hint_levels as i32,
+            init_friendship: s.initial_friendship as i32,
+            init_stats_sum,
+            energy_cost_red: s.energy_cost_red as i32,
+            wit_friend_recovery: s.wit_friend_recovery as i32,
+            event_recovery: s.event_recovery as i32,
+            speed_bonus: s.speed_bonus as i32,
+            stamina_bonus: s.stamina_bonus as i32,
+            power_bonus: s.power_bonus as i32,
+            guts_bonus: s.guts_bonus as i32,
+            wit_bonus: s.wit_bonus as i32,
             stat_bonus_text: if stat_bonuses.is_empty() { "—".to_string() } else { stat_bonuses.join(", ") },
             scenario_bonus_note: scen_note,
             reason,
             ..Default::default()
+        };
+
+        let sim = SimCard::from_computed(msc, s, lb);
+
+        PreparedSupportCard {
+            entry,
+            sim,
+            intrinsic_power,
+            compat_skills,
+            recovery_power: rec_power,
+            is_scen_link,
         }
     }
 
@@ -430,8 +754,15 @@ impl<'a> SupportDeckOptimizer<'a> {
             if !good_skills.contains(&sn) {
                 good_skills.push(sn.clone());
             }
-            let rarity = sk_obj.map(|s| s.rarity).unwrap_or(if is_evt { 2 } else { 1 });
-            let color_tier = if rarity == 2 || is_evt { "gold" } else { "white" }.to_string();
+            let rarity = sk_obj.map(|s| s.rarity).unwrap_or(1);
+            let color_tier = if rarity >= 6 {
+                "pink"
+            } else if rarity == 2 {
+                "gold"
+            } else {
+                "white"
+            }
+            .to_string();
             let mut item = RecommendedSkillItem {
                 skill_id: sk_id,
                 name: sn,
@@ -450,7 +781,7 @@ impl<'a> SupportDeckOptimizer<'a> {
         good_skill_tiers.sort_by(|a, b| {
             let ta = if a.color_tier == "gold" { 0 } else { 1 };
             let tb = if b.color_tier == "gold" { 0 } else { 1 };
-            ta.cmp(&tb).then_with(|| b.expected_tt_score.cmp(&a.expected_tt_score))
+            ta.cmp(&tb).then_with(|| b.tt_per_100_sp.cmp(&a.tt_per_100_sp))
         });
         good_skill_tiers.truncate(5);
         good_skills.truncate(5);
@@ -459,168 +790,196 @@ impl<'a> SupportDeckOptimizer<'a> {
     }
 }
 
-fn compute_trainee_delta(type_name: &str, trainee: Option<&MasterCard>, cat_index: usize) -> f64 {
-    let Some(t) = trainee else { return 0.0 };
-    let mut d = 0.0;
-    if type_name == "Speed" && t.talent_speed == 0 {
-        d += 5.0;
-    }
-    if type_name == "Stamina" && t.talent_stamina == 0 && cat_index >= 2 {
-        d += 6.0;
-    }
-    if type_name == "Wit" && t.talent_wiz >= 10 {
-        d += 4.0;
-    }
-    d
-}
-
-fn clone_with_delta(s: &DeckCardEntry, delta: f64) -> DeckCardEntry {
-    let mut c = s.clone();
-    c.score = ((s.score + delta) * 10.0).round() / 10.0;
-    c
-}
-
-fn get_quotas(cat_index: usize) -> HashMap<&'static str, i32> {
-    let mut q = HashMap::new();
-    if cat_index == 3 {
-        q.insert("Speed", 2);
-        q.insert("Stamina", 2);
-        q.insert("Wit", 1);
-        q.insert("Flex", 1);
-    } else if cat_index == 2 {
-        q.insert("Speed", 3);
-        q.insert("Stamina", 1);
-        q.insert("Wit", 1);
-        q.insert("Flex", 1);
-    } else {
-        q.insert("Speed", 3);
-        q.insert("Wit", 2);
-        q.insert("Flex", 1);
-    }
-    q
-}
-
-fn normalize_bucket(type_name: &str, cat_index: usize) -> &'static str {
-    if type_name == "Speed" {
-        "Speed"
-    } else if type_name == "Wit" {
-        "Wit"
-    } else if type_name == "Stamina" && cat_index >= 2 {
-        "Stamina"
-    } else {
-        "Flex"
-    }
-}
-
-fn select_cards_respecting_quotas(
-    sorted_pool: &[DeckCardEntry],
-    quotas: &HashMap<&'static str, i32>,
-    borrow: Option<&DeckCardEntry>,
-    count_needed: usize,
-) -> Vec<DeckCardEntry> {
-    let mut selected = Vec::new();
-    let mut used_charas = HashSet::new();
-    let mut used_cards = HashSet::new();
-    if let Some(b) = borrow {
-        if b.chara_id > 0 {
-            used_charas.insert(b.chara_id);
-        }
-        used_cards.insert(b.support_card_id);
-    }
-
-    let mut rem = quotas.clone();
-    let cat_hint = match rem.get("Stamina").copied() {
-        Some(v) if v >= 2 => 3,
-        Some(_) => 2,
-        None => 0,
-    };
-
-    for c in sorted_pool {
-        if selected.len() >= count_needed {
-            break;
-        }
-        if used_cards.contains(&c.support_card_id) || (c.chara_id > 0 && used_charas.contains(&c.chara_id)) {
+fn build_equal_footing_owned_shortlist<'a>(
+    owned: &'a [PreparedSupportCard],
+    trainee_chara: i32,
+    cat_index: usize,
+) -> Vec<&'a PreparedSupportCard> {
+    let mut by_type: [Vec<&'a PreparedSupportCard>; 6] = Default::default();
+    for c in owned {
+        if c.entry.chara_id > 0 && c.entry.chara_id == trainee_chara {
             continue;
         }
-        let b = normalize_bucket(&c.type_name, cat_hint);
-        if let Some(q) = rem.get_mut(b) {
-            if *q > 0 {
-                *q -= 1;
-                used_cards.insert(c.support_card_id);
-                if c.chara_id > 0 {
-                    used_charas.insert(c.chara_id);
-                }
-                selected.push(c.clone());
+        by_type[c.sim.type_idx.min(5)].push(c);
+    }
+    for bucket in &mut by_type {
+        bucket.sort_by(|a, b| b.intrinsic_power.total_cmp(&a.intrinsic_power));
+    }
+
+    let limits = [
+        4,                                     // Speed
+        if cat_index >= 2 { 3 } else { 1 },    // Stamina
+        3,                                     // Power
+        4,                                     // Guts
+        4,                                     // Wit
+        2,                                     // Pal/Group
+    ];
+
+    let mut shortlist = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for t in 0..6 {
+        for c in by_type[t].iter().take(limits[t]) {
+            if seen_ids.insert(c.entry.support_card_id) {
+                shortlist.push(*c);
             }
         }
     }
-
-    for c in sorted_pool {
-        if selected.len() >= count_needed {
-            break;
-        }
-        if used_cards.contains(&c.support_card_id) || (c.chara_id > 0 && used_charas.contains(&c.chara_id)) {
-            continue;
-        }
-        used_cards.insert(c.support_card_id);
-        if c.chara_id > 0 {
-            used_charas.insert(c.chara_id);
-        }
-        selected.push(c.clone());
-    }
-    selected
+    shortlist
 }
 
-fn evaluate_deck_synergy(
-    owned: &[DeckCardEntry],
-    borrow: Option<&DeckCardEntry>,
+fn build_equal_footing_borrow_shortlist(
+    borrow: &[PreparedSupportCard],
+    trainee_chara: i32,
+    per_type_limit: usize,
+) -> Vec<usize> {
+    let mut by_type: [Vec<(usize, f64)>; 6] = Default::default();
+    for (idx, c) in borrow.iter().enumerate() {
+        if c.entry.chara_id > 0 && c.entry.chara_id == trainee_chara {
+            continue;
+        }
+        let f_bonus = if c.entry.borrow_in_friends { 8.0 } else { 0.0 };
+        by_type[c.sim.type_idx.min(5)].push((idx, c.intrinsic_power + f_bonus));
+    }
+    for bucket in &mut by_type {
+        bucket.sort_by(|a, b| b.1.total_cmp(&a.1));
+    }
+
+    let mut indices = Vec::new();
+    for bucket in &by_type {
+        for &(idx, _) in bucket.iter().take(per_type_limit) {
+            indices.push(idx);
+        }
+    }
+    indices
+}
+
+fn generate_diverse_seeds(
+    owned: &[&PreparedSupportCard],
+    borrow: Option<&PreparedSupportCard>,
     cat_index: usize,
-    scen: Option<&MasterScenario>,
-) -> f64 {
-    let sid = scen.map(|s| s.scenario_id).unwrap_or(5);
-    let mut bonus = 0.0;
-    let mut has_pal_or_group = borrow.is_some_and(|b| b.type_name == "Pal" || b.type_name == "Group");
-    let mut has_creek = borrow.is_some_and(|b| b.support_card_id == 30016);
-    let mut has_30137 = borrow.is_some_and(|b| b.support_card_id == 30137);
-    let mut has_30052 = borrow.is_some_and(|b| b.support_card_id == 30052);
-    let mut has_10083 = borrow.is_some_and(|b| b.support_card_id == 10083);
-    let mut has_30036 = borrow.is_some_and(|b| b.support_card_id == 30036);
-    let mut has_ura_pal = borrow.is_some_and(|b| b.support_card_id == 30021 || b.support_card_id == 20021);
-    let mut total_rb = borrow.map(|b| b.race_bonus).unwrap_or(0);
-    let mut spd_cnt = i32::from(borrow.is_some_and(|b| b.type_name == "Speed"));
-    let mut wit_cnt = i32::from(borrow.is_some_and(|b| b.type_name == "Wit"));
+) -> Vec<Vec<usize>> {
+    let borrow_chara = borrow.map(|b| b.entry.chara_id).unwrap_or(0);
+    let borrow_type = borrow.map(|b| b.sim.type_idx).unwrap_or(99);
 
-    for c in owned {
-        if c.type_name == "Pal" || c.type_name == "Group" { has_pal_or_group = true; }
-        if c.support_card_id == 30016 { has_creek = true; }
-        if c.support_card_id == 30137 { has_30137 = true; }
-        if c.support_card_id == 30052 { has_30052 = true; }
-        if c.support_card_id == 10083 { has_10083 = true; }
-        if c.support_card_id == 30036 { has_30036 = true; }
-        if c.support_card_id == 30021 || c.support_card_id == 20021 { has_ura_pal = true; }
-        total_rb += c.race_bonus;
-        if c.type_name == "Speed" { spd_cnt += 1; }
-        if c.type_name == "Wit" { wit_cnt += 1; }
-    }
+    let pick_seed = |prefs: &[usize]| -> Vec<usize> {
+        let mut seed = Vec::with_capacity(5);
+        let mut used_charas = HashSet::new();
+        if borrow_chara > 0 {
+            used_charas.insert(borrow_chara);
+        }
+        // Prefer scenario link if not already borrowed
+        if borrow_type != 5 {
+            if let Some((idx, p)) = owned.iter().enumerate().find(|(_, c)| {
+                c.is_scen_link && c.sim.type_idx == 5 && (c.entry.chara_id == 0 || !used_charas.contains(&c.entry.chara_id))
+            }) {
+                seed.push(idx);
+                if p.entry.chara_id > 0 {
+                    used_charas.insert(p.entry.chara_id);
+                }
+            }
+        }
+        // On Med/Long ensure Stamina card in seed if not borrowed
+        if cat_index >= 2 && borrow_type != 1 {
+            let need_sta = if cat_index == 3 { 2 } else { 1 };
+            let mut got = 0;
+            for (idx, p) in owned.iter().enumerate() {
+                if got >= need_sta || seed.len() >= 5 {
+                    break;
+                }
+                if p.sim.type_idx == 1 && !seed.contains(&idx) && (p.entry.chara_id == 0 || !used_charas.contains(&p.entry.chara_id)) {
+                    seed.push(idx);
+                    if p.entry.chara_id > 0 {
+                        used_charas.insert(p.entry.chara_id);
+                    }
+                    got += 1;
+                }
+            }
+        }
+        for &target_t in prefs {
+            if seed.len() >= 5 {
+                break;
+            }
+            for (idx, p) in owned.iter().enumerate() {
+                if p.sim.type_idx == target_t
+                    && !seed.contains(&idx)
+                    && (p.entry.chara_id == 0 || !used_charas.contains(&p.entry.chara_id))
+                {
+                    seed.push(idx);
+                    if p.entry.chara_id > 0 {
+                        used_charas.insert(p.entry.chara_id);
+                    }
+                    break;
+                }
+            }
+        }
+        for (idx, p) in owned.iter().enumerate() {
+            if seed.len() >= 5 {
+                break;
+            }
+            if !seed.contains(&idx) && (p.entry.chara_id == 0 || !used_charas.contains(&p.entry.chara_id)) {
+                seed.push(idx);
+                if p.entry.chara_id > 0 {
+                    used_charas.insert(p.entry.chara_id);
+                }
+            }
+        }
+        seed
+    };
 
-    if cat_index >= 2 && has_creek {
-        bonus += 14.0;
+    let seed_templates: [&[usize]; 4] = [
+        &[0, 0, 4, 4, 0], // Speed + Wit core
+        &[3, 3, 3, 0, 4], // Guts core (2-3 Guts + Speed + Wit!)
+        &[0, 2, 4, 3, 0], // Speed + Power + Wit/Guts hybrid
+        &[0, 4, 3, 2, 1], // Balanced mixed core
+    ];
+
+    let mut seeds = Vec::new();
+    let mut seen_sets: Vec<Vec<usize>> = Vec::new();
+    for tpl in &seed_templates {
+        let mut s = pick_seed(tpl);
+        let mut sorted = s.clone();
+        sorted.sort_unstable();
+        if s.len() == 5 && !seen_sets.contains(&sorted) {
+            seen_sets.push(sorted);
+            seeds.push(std::mem::take(&mut s));
+        }
     }
-    if sid == 5 && has_30137 {
-        bonus += 16.0;
-    } else if sid == 3 {
-        if has_30052 { bonus += 16.0; } else if has_10083 { bonus += 7.0; }
-        if spd_cnt >= 2 && wit_cnt >= 2 { bonus += 4.0; }
-    } else if sid == 4 {
-        if total_rb >= 50 { bonus += 22.0; } else if total_rb >= 35 { bonus += 10.0; }
-    } else if sid == 2 && has_30036 {
-        bonus += 12.0;
-    } else if sid == 1 && has_ura_pal {
-        bonus += 8.0;
-    } else if has_pal_or_group && sid != 4 {
-        bonus += 5.0;
+    seeds
+}
+
+fn collect_trainee_compat_skills(
+    master: &MasterData,
+    trainee: Option<&MasterCard>,
+    cat_index: usize,
+    style_id: i32,
+) -> Vec<SkillEvaluation> {
+    let mut out = Vec::new();
+    let Some(mc) = trainee else { return out };
+    if mc.unique_skill_id > 0 {
+        let ev = evaluate_skill_default(master, mc.unique_skill_id, cat_index, style_id);
+        out.push(ev);
     }
-    bonus
+    for ev_sk in &mc.evolved_skills {
+        let ev = evaluate_skill_default(master, ev_sk.skill_id, cat_index, style_id);
+        if ev.is_compatible {
+            out.push(ev);
+        }
+    }
+    for aw in &mc.awakening_skills {
+        let ev = evaluate_skill_default(master, aw.skill_id, cat_index, style_id);
+        if ev.is_compatible {
+            out.push(ev);
+        }
+    }
+    out
+}
+
+fn default_sparks_for_cat(cat_index: usize) -> [f64; 5] {
+    if cat_index >= 2 {
+        [36.0, 96.0, 36.0, 0.0, 0.0]
+    } else {
+        [48.0, 24.0, 96.0, 0.0, 0.0]
+    }
 }
 
 fn attach_borrow_friends(entry: &mut DeckCardEntry, account: &AccountData) {

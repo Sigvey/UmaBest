@@ -9,6 +9,7 @@ use winreg::enums::*;
 use winreg::RegKey;
 
 const MILESTONE_LEVELS: [i32; 11] = [1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50];
+const EMBEDDED_EVENT_SKILLS_JSON: &str = include_str!("../assets/support_event_skills.json");
 
 pub fn find_master_db_path(configured_path: &str, app_dir: &Path) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -155,7 +156,7 @@ pub fn load_master_db(configured_path: &str, app_dir: &Path) -> MasterData {
 
     api.query(
         db,
-        "SELECT id, rarity, group_id, grade_value, skill_category, precondition_1, condition_1, condition_2, icon_id, \
+        "SELECT id, rarity, group_id, group_rate, grade_value, skill_category, precondition_1, condition_1, condition_2, icon_id, \
          float_ability_time_1, ability_type_1_1, float_ability_value_1_1, target_type_1_1, \
          ability_type_1_2, float_ability_value_1_2, target_type_1_2, \
          ability_type_1_3, float_ability_value_1_3, target_type_1_3, \
@@ -167,32 +168,45 @@ pub fn load_master_db(configured_path: &str, app_dir: &Path) -> MasterData {
                 skill_id,
                 rarity: sq.col_int(stmt, 1),
                 group_id: sq.col_int(stmt, 2),
-                grade_value: sq.col_int(stmt, 3),
-                skill_category: sq.col_int(stmt, 4),
-                precondition_1: sq.read_utf8(stmt, 5),
-                condition_1: sq.read_utf8(stmt, 6),
-                condition_2: sq.read_utf8(stmt, 7),
-                icon_id: sq.col_int(stmt, 8),
-                float_ability_time_1: sq.col_int(stmt, 9),
-                ability_type_1_1: sq.col_int(stmt, 10),
-                float_ability_value_1_1: sq.col_int(stmt, 11),
-                target_type_1_1: sq.col_int(stmt, 12),
-                ability_type_1_2: sq.col_int(stmt, 13),
-                float_ability_value_1_2: sq.col_int(stmt, 14),
-                target_type_1_2: sq.col_int(stmt, 15),
-                ability_type_1_3: sq.col_int(stmt, 16),
-                float_ability_value_1_3: sq.col_int(stmt, 17),
-                target_type_1_3: sq.col_int(stmt, 18),
-                float_ability_time_2: sq.col_int(stmt, 19),
-                ability_type_2_1: sq.col_int(stmt, 20),
-                float_ability_value_2_1: sq.col_int(stmt, 21),
-                target_type_2_1: sq.col_int(stmt, 22),
+                group_rate: sq.col_int(stmt, 3),
+                grade_value: sq.col_int(stmt, 4),
+                skill_category: sq.col_int(stmt, 5),
+                precondition_1: sq.read_utf8(stmt, 6),
+                condition_1: sq.read_utf8(stmt, 7),
+                condition_2: sq.read_utf8(stmt, 8),
+                icon_id: sq.col_int(stmt, 9),
+                float_ability_time_1: sq.col_int(stmt, 10),
+                ability_type_1_1: sq.col_int(stmt, 11),
+                float_ability_value_1_1: sq.col_int(stmt, 12),
+                target_type_1_1: sq.col_int(stmt, 13),
+                ability_type_1_2: sq.col_int(stmt, 14),
+                float_ability_value_1_2: sq.col_int(stmt, 15),
+                target_type_1_2: sq.col_int(stmt, 16),
+                ability_type_1_3: sq.col_int(stmt, 17),
+                float_ability_value_1_3: sq.col_int(stmt, 18),
+                target_type_1_3: sq.col_int(stmt, 19),
+                float_ability_time_2: sq.col_int(stmt, 20),
+                ability_type_2_1: sq.col_int(stmt, 21),
+                float_ability_value_2_1: sq.col_int(stmt, 22),
+                target_type_2_1: sq.col_int(stmt, 23),
                 name: skill_names.get(&skill_id).cloned().unwrap_or_else(|| format!("Skill #{}", skill_id)),
                 description: skill_descs.get(&skill_id).cloned().unwrap_or_default(),
                 ..Default::default()
             };
             parse_skill_compat(&mut s);
             data.skills.insert(s.skill_id, s);
+        },
+    );
+
+    api.query(
+        db,
+        "SELECT id, need_skill_point FROM single_mode_skill_need_point",
+        |sq, stmt| {
+            let sid = sq.col_int(stmt, 0);
+            let pts = sq.col_int(stmt, 1);
+            if let Some(sk) = data.skills.get_mut(&sid) {
+                sk.base_sp_cost = pts;
+            }
         },
     );
 
@@ -315,7 +329,8 @@ pub fn load_master_db(configured_path: &str, app_dir: &Path) -> MasterData {
     let mut unique_effects: HashMap<i32, SupportUniqueEffect> = HashMap::new();
     api.query(
         db,
-        "SELECT id, lv, type_0, value_0, type_1, value_1 FROM support_card_unique_effect",
+        "SELECT id, lv, type_0, value_0, value_0_1, value_0_2, value_0_3, value_0_4, \
+         type_1, value_1, value_1_1, value_1_2, value_1_3, value_1_4 FROM support_card_unique_effect",
         |sq, stmt| {
             let id = sq.col_int(stmt, 0);
             unique_effects.insert(
@@ -324,8 +339,16 @@ pub fn load_master_db(configured_path: &str, app_dir: &Path) -> MasterData {
                     unlock_level: sq.col_int(stmt, 1),
                     type_0: sq.col_int(stmt, 2),
                     value_0: sq.col_int(stmt, 3),
-                    type_1: sq.col_int(stmt, 4),
-                    value_1: sq.col_int(stmt, 5),
+                    value_0_1: sq.col_int(stmt, 4),
+                    value_0_2: sq.col_int(stmt, 5),
+                    value_0_3: sq.col_int(stmt, 6),
+                    value_0_4: sq.col_int(stmt, 7),
+                    type_1: sq.col_int(stmt, 8),
+                    value_1: sq.col_int(stmt, 9),
+                    value_1_1: sq.col_int(stmt, 10),
+                    value_1_2: sq.col_int(stmt, 11),
+                    value_1_3: sq.col_int(stmt, 12),
+                    value_1_4: sq.col_int(stmt, 13),
                 },
             );
         },
@@ -465,7 +488,65 @@ pub fn load_master_db(configured_path: &str, app_dir: &Path) -> MasterData {
         },
     );
 
+    api.query(
+        db,
+        "SELECT level, score_rate FROM support_card_team_score_bonus ORDER BY level ASC",
+        |sq, stmt| {
+            data.support_bonus_milestones.push(SupportBonusMilestone {
+                level: sq.col_int(stmt, 0),
+                score_rate_bp: sq.col_int(stmt, 1),
+            });
+        },
+    );
+
+    api.query(
+        db,
+        "SELECT rarity, level, total_exp FROM support_card_level",
+        |sq, stmt| {
+            data.support_level_exp
+                .insert((sq.col_int(stmt, 0), sq.col_int(stmt, 1)), sq.col_int(stmt, 2));
+        },
+    );
+
+    let mut course_rows: Vec<(i32, i32, i32, i32)> = Vec::new();
+    api.query(
+        db,
+        "SELECT race_track_id, distance, ground, turn FROM race_course_set",
+        |sq, stmt| {
+            course_rows.push((
+                sq.col_int(stmt, 0),
+                sq.col_int(stmt, 1),
+                sq.col_int(stmt, 2),
+                sq.col_int(stmt, 3),
+            ));
+        },
+    );
+
+    api.query(
+        db,
+        "SELECT team_rank, team_rank_group, team_min_value, team_max_value FROM team_stadium_rank ORDER BY team_rank ASC",
+        |sq, stmt| {
+            let tr = sq.col_int(stmt, 0);
+            let grp = sq.col_int(stmt, 1);
+            let min_v = sq.col_int(stmt, 2);
+            let max_v = sq.col_int(stmt, 3);
+            data.team_ranks.push(TeamRankRow {
+                team_rank: tr,
+                team_rank_group: grp,
+                min_value: min_v,
+                max_value: max_v,
+                label: team_rank_label(tr, grp),
+            });
+        },
+    );
+
     api.close(db);
+
+    compute_skill_sp_chains(&mut data);
+    compute_track_pools(&mut data, &course_rows);
+    if data.support_bonus_milestones.is_empty() {
+        seed_default_support_bonus_milestones(&mut data);
+    }
 
     if data.scenarios.is_empty() {
         seed_fallback_scenarios(&mut data);
@@ -476,6 +557,7 @@ pub fn load_master_db(configured_path: &str, app_dir: &Path) -> MasterData {
         }
     }
 
+    seed_embedded_event_skills(&mut data);
     seed_curated_fallbacks(&mut data);
     data.is_loaded = true;
     data.load_message = i18n::tf(
@@ -489,6 +571,57 @@ pub fn load_master_db(configured_path: &str, app_dir: &Path) -> MasterData {
         ],
     );
     data
+}
+
+pub fn team_rank_label(team_rank: i32, group: i32) -> String {
+    match group {
+        1 => "G".to_string(),
+        2 => match team_rank - 2 {
+            0 => "E".to_string(),
+            n => format!("E{}", n),
+        },
+        3 => match team_rank - 6 {
+            0 => "D".to_string(),
+            n => format!("D{}", n),
+        },
+        4 => match team_rank - 10 {
+            0 => "C".to_string(),
+            n => format!("C{}", n),
+        },
+        5 => match team_rank - 14 {
+            0 => "B".to_string(),
+            n => format!("B{}", n),
+        },
+        6 => match team_rank - 18 {
+            0 => "A".to_string(),
+            n => format!("A{}", n),
+        },
+        7 => match team_rank - 24 {
+            0 => "S".to_string(),
+            n => format!("S{}", n),
+        },
+        8 => match team_rank - 30 {
+            0 => "SS".to_string(),
+            n => format!("SS{}", n),
+        },
+        9 => match team_rank - 36 {
+            0 => "UG".to_string(),
+            n => format!("UG{}", n),
+        },
+        10 => match team_rank - 46 {
+            0 => "UF".to_string(),
+            n => format!("UF{}", n),
+        },
+        11 => match team_rank - 56 {
+            0 => "UE".to_string(),
+            n => format!("UE{}", n),
+        },
+        12 => match team_rank - 66 {
+            0 => "UD".to_string(),
+            n => format!("UD{}", n),
+        },
+        _ => format!("Rank {}", team_rank),
+    }
 }
 
 pub fn scenario_short_name(id: i32, raw_name: &str) -> String {
@@ -569,23 +702,217 @@ fn seed_fallback_scenarios(data: &mut MasterData) {
     data.latest_scenario_id = 5;
 }
 
+fn seed_embedded_event_skills(data: &mut MasterData) {
+    let Ok(map) = serde_json::from_str::<HashMap<String, Vec<i32>>>(EMBEDDED_EVENT_SKILLS_JSON) else {
+        return;
+    };
+    for (id_str, skill_ids) in map {
+        let Ok(sc_id) = id_str.parse::<i32>() else { continue };
+        let Some(sc) = data.support_cards.get_mut(&sc_id) else {
+            continue;
+        };
+        for sk_id in skill_ids {
+            if sk_id > 0 && data.skills.contains_key(&sk_id) && !sc.event_skill_ids.contains(&sk_id) {
+                sc.event_skill_ids.push(sk_id);
+            }
+        }
+    }
+}
+
 fn seed_curated_fallbacks(data: &mut MasterData) {
-    apply_curated(data, 30028, 22.0, "curated.30028", &[200331]);
-    apply_curated(data, 30016, 20.0, "curated.30016", &[200351]);
-    apply_curated(data, 30010, 20.0, "curated.30010", &[200581]);
-    apply_curated(data, 30025, 10.0, "Special Week Speed SSR, Gourmand (Pace recovery)", &[200591]);
-    apply_curated(data, 30001, 10.0, "Suzuka Speed, Concentration / Left-Handed", &[200461]);
-    apply_curated(data, 30021, 10.0, "curated.30021", &[200461]);
-    apply_curated(data, 30009, 12.0, "curated.30009", &[]);
-    apply_curated(data, 30011, 11.0, "curated.30011", &[]);
-    apply_curated(data, 30036, 10.0, "curated.30036", &[]);
-    apply_curated(data, 30040, 14.0, "Nice Nature Wit, On Your Left! + 15% Race Bonus", &[]);
-    apply_curated(data, 30052, 12.0, "curated.30052", &[]);
-    apply_curated(data, 30086, 17.0, "curated.30086", &[]);
-    apply_curated(data, 30107, 17.0, "curated.30107", &[]);
-    apply_curated(data, 30134, 20.0, "curated.30134", &[]);
-    apply_curated(data, 30137, 14.0, "curated.30137", &[]);
-    apply_curated(data, 30145, 16.0, "Agnes Tachyon Speed SSR", &[]);
+    // Zero curated_meta_bonus: all support cards are evaluated from first-principles stats & real skill values
+    apply_curated(data, 30028, 0.0, "curated.30028", &[200331]);
+    apply_curated(data, 30016, 0.0, "curated.30016", &[200351]);
+    apply_curated(data, 30010, 0.0, "curated.30010", &[200581]);
+    apply_curated(data, 30025, 0.0, "Special Week Speed SSR, Gourmand (Pace recovery)", &[200591]);
+    apply_curated(data, 30021, 0.0, "curated.30021", &[200431]);
+    apply_curated(data, 30009, 0.0, "curated.30009", &[]);
+    apply_curated(data, 30011, 0.0, "curated.30011", &[]);
+    apply_curated(data, 30036, 0.0, "curated.30036", &[]);
+    apply_curated(data, 30052, 0.0, "curated.30052", &[]);
+    apply_curated(data, 30078, 0.0, "Matikanefukukitaru Speed SSR", &[]);
+    apply_curated(data, 30086, 0.0, "curated.30086", &[]);
+    apply_curated(data, 30097, 0.0, "Mr. C.B. Wit SSR", &[]);
+    apply_curated(data, 30101, 0.0, "Agnes Tachyon Speed SSR", &[]);
+    apply_curated(data, 30107, 0.0, "curated.30107", &[]);
+    apply_curated(data, 30134, 0.0, "curated.30134", &[]);
+    apply_curated(data, 30137, 0.0, "curated.30137", &[]);
+}
+
+fn seed_default_support_bonus_milestones(data: &mut MasterData) {
+    for (level, score_rate_bp) in [(20, 1), (25, 2), (30, 2), (35, 2), (40, 3), (45, 5), (50, 5)] {
+        data.support_bonus_milestones
+            .push(SupportBonusMilestone { level, score_rate_bp });
+    }
+}
+
+fn compute_skill_sp_chains(data: &mut MasterData) {
+    let mut by_group: HashMap<i32, HashMap<i32, (i32, i32)>> = HashMap::new();
+    for s in data.skills.values() {
+        if s.group_id > 0 && s.group_rate >= 1 {
+            let grp = by_group.entry(s.group_id).or_default();
+            let replace = match grp.get(&s.group_rate) {
+                None => true,
+                Some(&(prev_id, prev_sp)) => {
+                    (prev_sp <= 0 && s.base_sp_cost > 0) || (prev_sp == s.base_sp_cost && s.skill_id < prev_id)
+                }
+            };
+            if replace {
+                grp.insert(s.group_rate, (s.skill_id, s.base_sp_cost));
+            }
+        }
+    }
+
+    for s in data.skills.values_mut() {
+        if (10000..200000).contains(&s.skill_id) && (3..=5).contains(&s.rarity) {
+            s.base_sp_cost = 0;
+            s.total_sp_cost = 0;
+            continue;
+        }
+        if s.group_id > 0 && s.group_rate >= 1 {
+            if let Some(grp) = by_group.get(&s.group_id) {
+                let mut total = 0;
+                for r in 1..=s.group_rate {
+                    if let Some(&(_, cost)) = grp.get(&r) {
+                        total += cost;
+                    }
+                }
+                s.total_sp_cost = if total > 0 { total } else { s.base_sp_cost };
+                if s.group_rate > 1 {
+                    if let Some(&(pid, _)) = grp.get(&(s.group_rate - 1)) {
+                        s.prereq_skill_id = pid;
+                    }
+                }
+            } else {
+                s.total_sp_cost = s.base_sp_cost;
+            }
+        } else {
+            s.total_sp_cost = s.base_sp_cost;
+        }
+    }
+
+    let mut evo_mappings: Vec<(i32, i32)> = Vec::new();
+    for mc in data.cards.values() {
+        for ev in &mc.evolved_skills {
+            let matching_gold = mc
+                .awakening_skills
+                .iter()
+                .find(|aw| {
+                    aw.need_rank == ev.need_rank
+                        && data.skills.get(&aw.skill_id).is_some_and(|s| s.rarity == 2)
+                })
+                .or_else(|| {
+                    mc.awakening_skills
+                        .iter()
+                        .find(|aw| aw.need_rank == ev.need_rank)
+                });
+            if let Some(aw) = matching_gold {
+                evo_mappings.push((ev.skill_id, aw.skill_id));
+            }
+        }
+    }
+    for (evo_id, gold_id) in evo_mappings {
+        data.evolved_base_gold_id.insert(evo_id, gold_id);
+        let (base_sp, total_sp) = data
+            .skills
+            .get(&gold_id)
+            .map(|g| (g.base_sp_cost, g.total_sp_cost))
+            .unwrap_or((0, 0));
+        if let Some(es) = data.skills.get_mut(&evo_id) {
+            if es.base_sp_cost == 0 {
+                es.base_sp_cost = base_sp;
+            }
+            if total_sp > 0 {
+                es.total_sp_cost = total_sp;
+            }
+        }
+    }
+}
+
+fn compute_track_pools(data: &mut MasterData, rows: &[(i32, i32, i32, i32)]) {
+    let mut buckets: [Vec<(i32, i32, i32)>; 5] = Default::default();
+    let mut dirt_all: Vec<(i32, i32, i32)> = Vec::new();
+    for &(track_id, dist, ground, turn) in rows {
+        if ground == 1 {
+            let cat = if dist <= 1400 {
+                0
+            } else if dist <= 1800 {
+                1
+            } else if dist <= 2400 {
+                2
+            } else {
+                3
+            };
+            buckets[cat].push((track_id, dist, turn));
+        } else if ground == 2 {
+            dirt_all.push((track_id, dist, turn));
+            if (1500..=1900).contains(&dist) {
+                buckets[4].push((track_id, dist, turn));
+            }
+        }
+    }
+    if buckets[4].is_empty() {
+        buckets[4] = dirt_all;
+    }
+
+    let defaults = [
+        (0.68, 0.24, 0.08, 0.52, 1200.0),
+        (0.60, 0.40, 0.0, 1.0, 1600.0),
+        (0.58, 0.42, 0.0, 0.72, 2100.0),
+        (0.84, 0.16, 0.0, 0.45, 2900.0),
+        (0.50, 0.50, 0.0, 0.85, 1650.0),
+    ];
+
+    for cat in 0..5 {
+        let list = &buckets[cat];
+        if list.is_empty() {
+            let (r, l, s, std_r, avg_d) = defaults[cat];
+            data.track_pools[cat] = TrackPoolStats {
+                total_courses: 0,
+                right_ratio: r,
+                left_ratio: l,
+                straight_ratio: s,
+                standard_dist_ratio: std_r,
+                track_ratios: HashMap::new(),
+                avg_distance: avg_d,
+            };
+            continue;
+        }
+        let n = list.len() as f64;
+        let mut right_cnt = 0;
+        let mut left_cnt = 0;
+        let mut straight_cnt = 0;
+        let mut std_cnt = 0;
+        let mut dist_sum = 0_i64;
+        let mut track_counts: HashMap<i32, i32> = HashMap::new();
+        for &(tid, dist, turn) in list {
+            if turn == 1 {
+                right_cnt += 1;
+            } else if turn == 2 {
+                left_cnt += 1;
+            } else if turn == 4 {
+                straight_cnt += 1;
+            }
+            if dist % 400 == 0 {
+                std_cnt += 1;
+            }
+            dist_sum += dist as i64;
+            *track_counts.entry(tid).or_insert(0) += 1;
+        }
+        let track_ratios = track_counts
+            .into_iter()
+            .map(|(tid, cnt)| (tid, (cnt as f64) / n))
+            .collect();
+        data.track_pools[cat] = TrackPoolStats {
+            total_courses: list.len() as i32,
+            right_ratio: (right_cnt as f64) / n,
+            left_ratio: (left_cnt as f64) / n,
+            straight_ratio: (straight_cnt as f64) / n,
+            standard_dist_ratio: (std_cnt as f64) / n,
+            track_ratios,
+            avg_distance: (dist_sum as f64) / n,
+        };
+    }
 }
 
 fn apply_curated(data: &mut MasterData, sc_id: i32, bonus: f64, note: &str, event_skills: &[i32]) {
@@ -640,19 +967,90 @@ pub fn compute_support_effects(card: &MasterSupportCard, level: i32) -> Computed
     }
     if let Some(uq) = &card.unique_effect {
         if level >= uq.unlock_level {
-            if uq.type_0 > 0 {
-                add_effect(&mut stats, uq.type_0, uq.value_0);
-            }
-            if uq.type_1 > 0 {
-                add_effect(&mut stats, uq.type_1, uq.value_1);
-            }
+            apply_unique_effect_slot(
+                &mut stats,
+                uq.type_0,
+                uq.value_0,
+                uq.value_0_1,
+                uq.value_0_2,
+                uq.value_0_3,
+                uq.value_0_4,
+            );
+            apply_unique_effect_slot(
+                &mut stats,
+                uq.type_1,
+                uq.value_1,
+                uq.value_1_1,
+                uq.value_1_2,
+                uq.value_1_3,
+                uq.value_1_4,
+            );
         }
     }
     stats
 }
 
+fn apply_unique_effect_slot(
+    s: &mut ComputedSupportStats,
+    typ: i32,
+    v0: i32,
+    v1: i32,
+    v2: i32,
+    v3: i32,
+    v4: i32,
+) {
+    if typ <= 0 {
+        return;
+    }
+    if typ < 100 {
+        add_effect(s, typ, v0);
+        return;
+    }
+    match typ {
+        101 => {
+            if v1 > 0 && v2 != 0 {
+                add_effect_f(s, v1, (v2 as f64) * 0.78);
+            }
+            if v3 > 0 && v4 != 0 {
+                add_effect_f(s, v3, (v4 as f64) * 0.78);
+            } else if v3 > 0 && v2 != 0 {
+                add_effect_f(s, v3, (v2 as f64) * 0.78);
+            }
+        }
+        102 => s.training_eff += (v1 as f64) * 0.50,
+        103 => s.training_eff += (v1 as f64) * 0.45,
+        104 => s.training_eff += (v1 as f64) * 0.70,
+        106 => {
+            if v1 > 0 && v2 != 0 {
+                let stacks = v0.max(1).min(5) as f64;
+                add_effect_f(s, v1, stacks * (v2 as f64) * 0.65);
+            }
+        }
+        107 => {
+            let eff_t = if v1 > 0 && v1 <= 30 { v1 } else { 1 };
+            add_effect_f(s, eff_t, (v2.max(10) as f64) * 0.45);
+        }
+        108 => s.training_eff += 8.0,
+        109 => s.training_eff += 10.0,
+        110 => s.training_eff += (v1.max(3) as f64) * 1.8,
+        111 => s.training_eff += (v1.max(3) as f64) * 2.8,
+        113 => s.training_eff += 6.0,
+        114 => s.training_eff += 10.0,
+        115 => s.initial_friendship += (v1.max(5) as f64) * 2.0,
+        116 => {
+            if v1 > 0 && v2 != 0 && v3 > 0 {
+                add_effect_f(s, v1, (v2 as f64) * (v3.min(5) as f64) * 0.80);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn add_effect(s: &mut ComputedSupportStats, typ: i32, val: i32) {
-    let v = val as f64;
+    add_effect_f(s, typ, val as f64);
+}
+
+fn add_effect_f(s: &mut ComputedSupportStats, typ: i32, v: f64) {
     match typ {
         1 => s.friendship_bonus += v,
         2 => s.mood_effect += v,
@@ -662,13 +1060,22 @@ fn add_effect(s: &mut ComputedSupportStats, typ: i32, val: i32) {
         6 => s.guts_bonus += v,
         7 => s.wit_bonus += v,
         8 => s.training_eff += v,
+        9 => s.init_speed += v,
+        10 => s.init_stamina += v,
+        11 => s.init_power += v,
+        12 => s.init_guts += v,
+        13 => s.init_wit += v,
         14 => s.initial_friendship += v,
         15 => s.race_bonus += v,
         16 => s.fan_bonus += v,
         17 => s.hint_levels += v,
         18 => s.hint_freq += v,
         19 => s.specialty_priority += v,
+        25 => s.event_recovery += v,
+        27 => s.failure_protection += v,
+        28 => s.energy_cost_red += v,
         30 => s.skill_point_bonus += v,
+        31 => s.wit_friend_recovery += v,
         _ => {}
     }
 }

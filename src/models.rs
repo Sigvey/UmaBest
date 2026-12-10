@@ -98,8 +98,12 @@ pub struct MasterSkill {
     pub description: String,
     pub rarity: i32,
     pub group_id: i32,
+    pub group_rate: i32,
     pub grade_value: i32,
     pub skill_category: i32,
+    pub base_sp_cost: i32,
+    pub total_sp_cost: i32,
+    pub prereq_skill_id: i32,
     pub precondition_1: String,
     pub condition_1: String,
     pub condition_2: String,
@@ -230,8 +234,16 @@ pub struct SupportUniqueEffect {
     pub unlock_level: i32,
     pub type_0: i32,
     pub value_0: i32,
+    pub value_0_1: i32,
+    pub value_0_2: i32,
+    pub value_0_3: i32,
+    pub value_0_4: i32,
     pub type_1: i32,
     pub value_1: i32,
+    pub value_1_1: i32,
+    pub value_1_2: i32,
+    pub value_1_3: i32,
+    pub value_1_4: i32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -273,13 +285,48 @@ pub struct ComputedSupportStats {
     pub guts_bonus: f64,
     pub wit_bonus: f64,
     pub training_eff: f64,
+    pub init_speed: f64,
+    pub init_stamina: f64,
+    pub init_power: f64,
+    pub init_guts: f64,
+    pub init_wit: f64,
     pub initial_friendship: f64,
     pub race_bonus: f64,
     pub fan_bonus: f64,
     pub hint_levels: f64,
     pub hint_freq: f64,
     pub specialty_priority: f64,
+    pub event_recovery: f64,
+    pub failure_protection: f64,
+    pub energy_cost_red: f64,
     pub skill_point_bonus: f64,
+    pub wit_friend_recovery: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TrackPoolStats {
+    pub total_courses: i32,
+    pub right_ratio: f64,
+    pub left_ratio: f64,
+    pub straight_ratio: f64,
+    pub standard_dist_ratio: f64,
+    pub track_ratios: HashMap<i32, f64>,
+    pub avg_distance: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SupportBonusMilestone {
+    pub level: i32,
+    pub score_rate_bp: i32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TeamRankRow {
+    pub team_rank: i32,
+    pub team_rank_group: i32,
+    pub min_value: i32,
+    pub max_value: i32,
+    pub label: String,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -298,6 +345,11 @@ pub struct MasterData {
     pub chara_relation_types: HashMap<i32, Vec<i32>>,
     pub effect_names: HashMap<i32, String>,
     pub race_names: HashMap<i32, String>,
+    pub support_bonus_milestones: Vec<SupportBonusMilestone>,
+    pub support_level_exp: HashMap<(i32, i32), i32>,
+    pub track_pools: [TrackPoolStats; 5],
+    pub evolved_base_gold_id: HashMap<i32, i32>,
+    pub team_ranks: Vec<TeamRankRow>,
 }
 
 impl MasterData {
@@ -332,6 +384,34 @@ impl MasterData {
             }
         }
         format!("Skill #{}", skill_id)
+    }
+
+    pub fn resolve_team_rank(&self, rating: i32) -> String {
+        if rating <= 0 {
+            return "G".to_string();
+        }
+        for row in &self.team_ranks {
+            if rating >= row.min_value && rating <= row.max_value {
+                return row.label.clone();
+            }
+        }
+        if let Some(last) = self.team_ranks.last() {
+            if rating > last.max_value {
+                return last.label.clone();
+            }
+        }
+        // Fallback if master.mdb is unavailable
+        if rating >= 360_000 {
+            format!("UF{}", ((rating - 360_000) / 7_500).min(9))
+        } else if rating >= 295_000 {
+            let sub = ((rating - 295_000) / 6_500).min(9);
+            if sub == 0 { "UG".to_string() } else { format!("UG{}", sub) }
+        } else if rating >= 265_000 {
+            let sub = ((rating - 265_000) / 5_000).min(5);
+            if sub == 0 { "SS".to_string() } else { format!("SS{}", sub) }
+        } else {
+            "S+".to_string()
+        }
     }
 }
 
@@ -551,6 +631,14 @@ pub struct RecommendedSkillItem {
     pub no_wit_check: bool,
     pub reliability_pct: i32,
     pub expected_tt_score: i32,
+    pub base_sp_cost: i32,
+    pub total_sp_cost: i32,
+    pub hint_lv3_sp_cost: i32,
+    pub tt_per_100_sp: i32,
+    pub value_tier: String,
+    pub compat_note: String,
+    pub is_sp_trap: bool,
+    pub group_id: i32,
     pub is_locked: bool,
     pub is_own_unique: bool,
 }
@@ -576,6 +664,16 @@ pub struct DeckCardEntry {
     pub race_bonus: i32,
     pub skill_point_bonus: i32,
     pub hint_levels: i32,
+    pub init_friendship: i32,
+    pub init_stats_sum: i32,
+    pub energy_cost_red: i32,
+    pub wit_friend_recovery: i32,
+    pub event_recovery: i32,
+    pub speed_bonus: i32,
+    pub stamina_bonus: i32,
+    pub power_bonus: i32,
+    pub guts_bonus: i32,
+    pub wit_bonus: i32,
     pub stat_bonus_text: String,
     pub borrow_in_friends: bool,
     pub borrow_friends: Vec<String>,
@@ -710,6 +808,10 @@ pub struct TtScoreBreakdown {
     pub expected_skill_procs: f64,
     pub has_style_clash: bool,
     pub evolved_skill_count: i32,
+    pub estimated_sp_budget: i32,
+    pub support_bonus_pct_real: f64,
+    pub score_range_low: f64,
+    pub score_range_high: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -733,6 +835,7 @@ pub struct RunnerPlan {
     pub style_apt: String,
     pub growth_summary: String,
     pub expected_tt_score: f64,
+    pub projected_rank_score: i32,
     pub unique_skill_id: i32,
     pub unique_skill_icon_id: i32,
     pub unique_skill_name: String,
@@ -765,7 +868,10 @@ pub struct CategoryPlan {
     pub category_name_ru: String,
     pub category_name_en: String,
     pub runners: Vec<RunnerPlan>,
+    pub category_team_bonus_pts: f64,
     pub total_category_score: f64,
+    pub avg_category_score: f64,
+    pub win_prob_pct: i32,
     pub recommended_scenario_id: i32,
     pub recommended_scenario_name: String,
     pub recommended_scenario_short: String,
@@ -824,7 +930,10 @@ pub struct CategoryPlanLite {
     pub category_id: String,
     pub category_name_ru: String,
     pub runners: Vec<CurrentRunnerEntry>,
+    pub category_team_bonus_pts: f64,
     pub total_category_score: f64,
+    pub avg_category_score: f64,
+    pub win_prob_pct: i32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -879,11 +988,21 @@ pub struct FriendAuditSummary {
 pub struct TeamTrialsPlan {
     pub generated_at: String,
     pub total_expected_tt_score: f64,
+    pub expected_avg_tt_score: f64,
     pub current_team_tt_score: f64,
+    pub current_avg_tt_score: f64,
     pub total_base_score: f64,
     pub current_base_score: f64,
     pub support_bonus_pct: f64,
+    pub opponent_bonus_pct: f64,
+    pub win_streak_bonus_pct: f64,
     pub team_score_multiplier: f64,
+    pub planned_team_rating: i32,
+    pub planned_team_rank: String,
+    pub current_team_rating: i32,
+    pub current_team_rank: String,
+    pub current_opponent_bonus_pct: f64,
+    pub current_team_multiplier: f64,
     pub categories: Vec<CategoryPlan>,
     pub current_team: CurrentTeamPlan,
     pub upgrade_priorities: Vec<UpgradePriorityItem>,

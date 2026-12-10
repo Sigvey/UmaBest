@@ -15,6 +15,7 @@ mod skill_desc;
 mod skill_eval;
 mod sqlite_native;
 mod theme;
+mod training_sim;
 mod ui;
 mod umadump_loader;
 mod umadump_runner;
@@ -112,26 +113,59 @@ fn run_self_test(out_path: &str, app_dir: PathBuf) {
         core.account.following_friends.len()
     ));
     lines.push(format!(
-        "PLAN_TOTAL={} CURRENT_TT={} MODE={} ANY_PREV={}",
+        "PLAN_TOTAL={} PLAN_AVG={} CURRENT_TT={} CUR_AVG={} MODE={} ANY_PREV={}",
         core.plan.total_expected_tt_score,
+        core.plan.expected_avg_tt_score,
         core.plan.current_team_tt_score,
+        core.plan.current_avg_tt_score,
         core.plan.scenario_mode,
         core.plan.any_previous_scenario_better
     ));
+    lines.push(format!(
+        "SUPPORT_BONUS={:.2}% PLAN_RANK={} ({}) PLAN_OPP={:.1}% STREAK={:.1}% PLAN_MULT={:.4} CUR_RANK={} ({}) CUR_OPP={:.1}% CUR_MULT={:.4}",
+        core.plan.support_bonus_pct,
+        core.plan.planned_team_rank,
+        core.plan.planned_team_rating,
+        core.plan.opponent_bonus_pct,
+        core.plan.win_streak_bonus_pct,
+        core.plan.team_score_multiplier,
+        core.plan.current_team_rank,
+        core.plan.current_team_rating,
+        core.plan.current_opponent_bonus_pct,
+        core.plan.current_team_multiplier
+    ));
 
+    let mut type_counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for cp in &core.plan.categories {
         lines.push(format!(
-            "CAT {}: Win={} ({}) Total={} Runners={}",
-            cp.category_name_ru, cp.recommended_scenario_short, cp.scenario_score_diff, cp.total_category_score, cp.runners.len()
+            "CAT {}: Win={} ({}) Peak={} Avg={} WinP={}% Runners={}",
+            cp.category_name_ru, cp.recommended_scenario_short, cp.scenario_score_diff, cp.total_category_score, cp.avg_category_score as i32, cp.win_prob_pct, cp.runners.len()
         ));
         for rn in &cp.runners {
+            for dc in &rn.deck.cards {
+                *type_counts.entry(dc.type_name.clone()).or_insert(0) += 1;
+            }
             let bname = rn.deck.borrow_card.as_ref().map(|b| b.name.as_str()).unwrap_or("-");
             lines.push(format!(
-                "  [{}] {} | Scen={} | Deck={} + Borrow={} | TT={}",
-                rn.slot_key, rn.name, rn.scenario_short_name, rn.deck.deck_pattern, bname, rn.expected_tt_score
+                "  [{}] {} | Scen={} | Deck={} + Borrow={} | Stats={}/{}/{}/{}/{} | SP={} | Rank={} | TT={}",
+                rn.slot_key,
+                rn.name,
+                rn.scenario_short_name,
+                rn.deck.deck_pattern,
+                bname,
+                rn.projected_stats.get("Speed").copied().unwrap_or(0),
+                rn.projected_stats.get("Stamina").copied().unwrap_or(0),
+                rn.projected_stats.get("Power").copied().unwrap_or(0),
+                rn.projected_stats.get("Guts").copied().unwrap_or(0),
+                rn.projected_stats.get("Wit").copied().unwrap_or(0),
+                rn.score_breakdown.estimated_sp_budget,
+                rn.projected_rank_score,
+                rn.expected_tt_score
             ));
         }
     }
+    let dtype_summary: Vec<String> = type_counts.iter().map(|(k, v)| format!("{}:{}", k, v)).collect();
+    lines.push(format!("DECK_TYPES={}", dtype_summary.join(", ")));
 
     if let Some(first_run) = core.plan.categories.first().and_then(|c| c.runners.first()) {
         if let Some(sk) = first_run.recommended_skills.first() {

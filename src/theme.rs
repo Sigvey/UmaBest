@@ -138,6 +138,10 @@ pub struct Palette {
     pub skill_chip_border: Color32,
     pub skill_chip_fg: Color32,
     pub progress_fill: Color32,
+    pub progress_fill_alt: Color32,
+    pub progress_track_bg: Color32,
+    pub progress_border: Color32,
+    pub progress_text: Color32,
 }
 
 impl Palette {
@@ -249,7 +253,11 @@ pub const DARK_PALETTE: Palette = Palette {
     skill_chip_hover: rgba(255, 255, 255, 34),
     skill_chip_border: rgba(255, 255, 255, 42),
     skill_chip_fg: Color32::from_rgb(226, 232, 240),
-    progress_fill: Color32::from_rgb(33, 149, 68),
+    progress_fill: Color32::from_rgb(42, 186, 86),
+    progress_fill_alt: Color32::from_rgb(214, 88, 84),
+    progress_track_bg: Color32::from_rgb(24, 38, 50),
+    progress_border: Color32::from_rgb(64, 96, 122),
+    progress_text: Color32::from_rgb(244, 248, 252),
 };
 
 pub const LIGHT_PALETTE: Palette = Palette {
@@ -332,6 +340,10 @@ pub const LIGHT_PALETTE: Palette = Palette {
     skill_chip_border: Color32::from_rgb(180, 152, 136),
     skill_chip_fg: Color32::from_rgb(66, 55, 55),
     progress_fill: Color32::from_rgb(33, 149, 68),
+    progress_fill_alt: Color32::from_rgb(162, 63, 60),
+    progress_track_bg: Color32::from_rgb(218, 193, 178),
+    progress_border: Color32::from_rgb(160, 134, 122),
+    progress_text: Color32::from_rgb(44, 34, 34),
 };
 
 pub fn palette() -> Palette {

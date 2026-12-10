@@ -3,7 +3,7 @@ use crate::i18n;
 use crate::img_cache::{ImageCache, ImageKey};
 use crate::master_db::load_master_db;
 use crate::models::*;
-use crate::optimizer::build_optimal_plan;
+use crate::optimizer::{build_optimal_plan, build_optimal_plan_with_progress, OptProgress};
 use crate::theme::{self, ThemeMode};
 use crate::umadump_loader::load_account;
 use crate::umadump_runner::UmadumpRunner;
@@ -12,6 +12,7 @@ use eframe::egui::{self, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -42,6 +43,8 @@ pub enum BgMsg {
     BatchFinished { updates: Vec<(String, Vec<UmaMoeCandidate>)>, msg: String },
     EnrichProgress { done: usize, total: usize, msg: String },
     EnrichFinished { updates: HashMap<i64, UmaMoeCandidate>, msg: String },
+    RecalcProgress { run_id: u64, prog: OptProgress },
+    RecalcFinished { run_id: u64, plan: TeamTrialsPlan },
 }
 
 pub struct AppCore {
@@ -60,7 +63,7 @@ pub struct AppCore {
 }
 
 impl AppCore {
-    pub fn load_from_disk(app_dir: PathBuf) -> Self {
+    fn load_inner(app_dir: PathBuf, compute_plan: bool) -> Self {
         let data_root = resolve_data_root(&app_dir);
         let portable_cfg = app_dir.join("umabest_config.json");
         let (config_path, config_existed) = if portable_cfg.is_file() {
@@ -90,8 +93,12 @@ impl AppCore {
         let mut account = load_account(&umadump_dir, &master);
         apply_friend_enrichments(&mut account, &friend_enrichment_cache);
         sort_account_collections(&mut account);
-        let mut affinity = AffinityCalculator::new(&master);
-        let plan = build_optimal_plan(&master, &mut affinity, &account, &config, &slot_rental_cache);
+        let plan = if compute_plan {
+            let mut affinity = AffinityCalculator::new(&master);
+            build_optimal_plan(&master, &mut affinity, &account, &config, &slot_rental_cache)
+        } else {
+            TeamTrialsPlan::default()
+        };
 
         Self {
             app_dir,
@@ -109,6 +116,14 @@ impl AppCore {
         }
     }
 
+    pub fn load_from_disk(app_dir: PathBuf) -> Self {
+        Self::load_inner(app_dir, true)
+    }
+
+    pub fn load_from_disk_fast(app_dir: PathBuf) -> Self {
+        Self::load_inner(app_dir, false)
+    }
+
     pub fn save_config(&self) {
         if let Some(parent) = self.config_path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -118,7 +133,7 @@ impl AppCore {
         }
     }
 
-    pub fn reload_data(&mut self, reload_master: bool) {
+    pub fn reload_data_only(&mut self, reload_master: bool) {
         if reload_master {
             self.master = Arc::new(load_master_db(&self.config.master_db_path, &self.app_dir));
         }
@@ -129,12 +144,6 @@ impl AppCore {
         self.account = load_account(&umadump_dir, &self.master);
         apply_friend_enrichments(&mut self.account, &self.friend_enrichment_cache);
         sort_account_collections(&mut self.account);
-        self.recalculate_plan();
-    }
-
-    pub fn recalculate_plan(&mut self) {
-        let mut affinity = AffinityCalculator::new(&self.master);
-        self.plan = build_optimal_plan(&self.master, &mut affinity, &self.account, &self.config, &self.slot_rental_cache);
     }
 }
 
@@ -258,11 +267,21 @@ pub struct UmaBestApp {
     batch_done: usize,
     batch_total: usize,
     batch_msg: String,
+    batch_started_at: Option<Instant>,
 
     enrich_running: bool,
     enrich_done: usize,
     enrich_total: usize,
     enrich_msg: String,
+    enrich_started_at: Option<Instant>,
+
+    recalc_running: bool,
+    recalc_run_id: u64,
+    recalc_cancel: Option<Arc<AtomicBool>>,
+    recalc_frac: f32,
+    recalc_stage: String,
+    recalc_detail: String,
+    recalc_started_at: Option<Instant>,
 
     show_setup_wizard: bool,
     setup_show_key: bool,
@@ -270,19 +289,23 @@ pub struct UmaBestApp {
     setup_status_ok: Option<bool>,
 
     toast: Option<(String, Instant)>,
+    ctx: egui::Context,
     bg_tx: Sender<BgMsg>,
     bg_rx: Receiver<BgMsg>,
 }
 
 impl Drop for UmaBestApp {
     fn drop(&mut self) {
+        if let Some(cancel) = &self.recalc_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
         let _ = self.core.dumper.stop();
     }
 }
 
 impl UmaBestApp {
     pub fn new(app_dir: PathBuf, ctx: egui::Context) -> Self {
-        let core = AppCore::load_from_disk(app_dir);
+        let core = AppCore::load_from_disk_fast(app_dir);
         theme::apply_to_egui(&ctx, theme::current_mode());
         let logo_tex = image::load_from_memory(include_bytes!("../assets/logo.png"))
             .ok()
@@ -292,7 +315,7 @@ impl UmaBestApp {
                 let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
                 ctx.load_texture("app_brand_logo", color_img, egui::TextureOptions::LINEAR)
             });
-        let img_cache = ImageCache::new(&core.cache_dir, ctx);
+        let img_cache = ImageCache::new(&core.cache_dir, ctx.clone());
         let (bg_tx, bg_rx) = mpsc::channel();
         let dumper_found = core.dumper.get_status().exe_found;
         let show_wizard = !core.config_existed || (!dumper_found && !core.config.onboarding_completed);
@@ -345,20 +368,75 @@ impl UmaBestApp {
             batch_done: 0,
             batch_total: 0,
             batch_msg: String::new(),
+            batch_started_at: None,
             enrich_running: false,
             enrich_done: 0,
             enrich_total: 0,
             enrich_msg: String::new(),
+            enrich_started_at: None,
+            recalc_running: false,
+            recalc_run_id: 0,
+            recalc_cancel: None,
+            recalc_frac: 0.0,
+            recalc_stage: String::new(),
+            recalc_detail: String::new(),
+            recalc_started_at: None,
             show_setup_wizard: show_wizard,
             setup_show_key: false,
             setup_status_msg: String::new(),
             setup_status_ok: None,
             toast: None,
+            ctx: ctx.clone(),
             bg_tx,
             bg_rx,
         };
         app.sync_config_fields();
+        app.start_plan_recalc();
         app
+    }
+
+    fn start_plan_recalc(&mut self) {
+        if let Some(prev) = &self.recalc_cancel {
+            prev.store(true, Ordering::Relaxed);
+        }
+        self.recalc_run_id = self.recalc_run_id.wrapping_add(1);
+        let run_id = self.recalc_run_id;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.recalc_cancel = Some(Arc::clone(&cancel));
+        self.recalc_running = true;
+        self.recalc_frac = 0.0;
+        self.recalc_stage = i18n::t("opt.prog.calculating");
+        self.recalc_detail.clear();
+        self.recalc_started_at = Some(Instant::now());
+
+        let master = Arc::clone(&self.core.master);
+        let account = self.core.account.clone();
+        let config = self.core.config.clone();
+        let cache = self.core.slot_rental_cache.clone();
+        let tx = self.bg_tx.clone();
+        let ctx_bg = self.ctx.clone();
+
+        thread::spawn(move || {
+            if let Some(plan) = build_optimal_plan_with_progress(
+                &master,
+                &account,
+                &config,
+                &cache,
+                &cancel,
+                |prog| {
+                    let _ = tx.send(BgMsg::RecalcProgress { run_id, prog });
+                    ctx_bg.request_repaint();
+                },
+            ) {
+                let _ = tx.send(BgMsg::RecalcFinished { run_id, plan });
+                ctx_bg.request_repaint();
+            }
+        });
+    }
+
+    fn reload_data_async(&mut self, reload_master: bool) {
+        self.core.reload_data_only(reload_master);
+        self.start_plan_recalc();
     }
 
     fn install_umadump_exe(&mut self, src_path: &Path) -> Result<String, String> {
@@ -393,7 +471,7 @@ impl UmaBestApp {
         self.core.save_config();
         self.core.dumper.update_paths(dst_str.clone(), dir_str);
         self.dump_status_cache = None;
-        self.core.reload_data(false);
+        self.reload_data_async(false);
         self.sync_config_fields();
 
         Ok(i18n::tf("install.ok", &[&dst_str]))
@@ -408,7 +486,7 @@ impl UmaBestApp {
             self.key_test_msg.clear();
             self.cfg_save_msg.clear();
             self.setup_status_msg.clear();
-            self.core.recalculate_plan();
+            self.start_plan_recalc();
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(i18n::t("app.window_title")));
             self.show_toast(i18n::tf("toast.lang_changed", &[&meta.name]));
         }
@@ -475,7 +553,7 @@ impl UmaBestApp {
             ctx.request_repaint();
         }
         if self.core.dumper.take_reload_pending() {
-            self.core.reload_data(false);
+            self.reload_data_async(false);
             self.show_toast(i18n::t("toast.dump_updated"));
         }
         while let Ok(msg) = self.bg_rx.try_recv() {
@@ -489,7 +567,7 @@ impl UmaBestApp {
                     if !cands.is_empty() {
                         self.core.slot_rental_cache.insert(slot_key, cands);
                         self.core.umamoe.save_slot_cache(&self.core.slot_rental_cache);
-                        self.core.recalculate_plan();
+                        self.start_plan_recalc();
                     }
                     self.show_toast(msg);
                 }
@@ -507,13 +585,14 @@ impl UmaBestApp {
                 }
                 BgMsg::BatchFinished { updates, msg } => {
                     self.batch_running = false;
+                    self.batch_started_at = None;
                     for (sk, cands) in updates {
                         if !cands.is_empty() {
                             self.core.slot_rental_cache.insert(sk, cands);
                         }
                     }
                     self.core.umamoe.save_slot_cache(&self.core.slot_rental_cache);
-                    self.core.recalculate_plan();
+                    self.start_plan_recalc();
                     self.show_toast(msg);
                 }
                 BgMsg::EnrichProgress { done, total, msg } => {
@@ -524,13 +603,31 @@ impl UmaBestApp {
                 }
                 BgMsg::EnrichFinished { updates, msg } => {
                     self.enrich_running = false;
+                    self.enrich_started_at = None;
                     for (vid, cand) in updates {
                         self.core.friend_enrichment_cache.insert(vid, cand);
                     }
                     self.core.umamoe.save_friend_enrichment_cache(&self.core.friend_enrichment_cache);
                     apply_friend_enrichments(&mut self.core.account, &self.core.friend_enrichment_cache);
-                    self.core.recalculate_plan();
+                    self.start_plan_recalc();
                     self.show_toast(msg);
+                }
+                BgMsg::RecalcProgress { run_id, prog } => {
+                    if run_id == self.recalc_run_id {
+                        self.recalc_running = true;
+                        self.recalc_frac = prog.fraction.clamp(0.0, 1.0);
+                        self.recalc_stage = prog.stage;
+                        self.recalc_detail = prog.detail;
+                    }
+                }
+                BgMsg::RecalcFinished { run_id, plan } => {
+                    if run_id == self.recalc_run_id {
+                        self.recalc_running = false;
+                        self.recalc_frac = 1.0;
+                        self.recalc_started_at = None;
+                        self.recalc_cancel = None;
+                        self.core.plan = plan;
+                    }
                 }
             }
             ctx.request_repaint();
@@ -558,6 +655,7 @@ impl UmaBestApp {
         self.batch_done = 0;
         self.batch_total = slots.len();
         self.batch_msg = i18n::t("bg.batch_start");
+        self.batch_started_at = Some(Instant::now());
 
         let umamoe = Arc::clone(&self.core.umamoe);
         let master = Arc::clone(&self.core.master);
@@ -614,6 +712,7 @@ impl UmaBestApp {
         self.enrich_done = 0;
         self.enrich_total = friends_to_check.len();
         self.enrich_msg = i18n::t("bg.enrich_start");
+        self.enrich_started_at = Some(Instant::now());
 
         let umamoe = Arc::clone(&self.core.umamoe);
         let master = Arc::clone(&self.core.master);
@@ -787,6 +886,21 @@ impl eframe::App for UmaBestApp {
                     }
                 });
 
+                if self.recalc_running {
+                    ui.add_space(6.0);
+                    let pct = (self.recalc_frac * 100.0).round() as i32;
+                    let left = if self.recalc_detail.is_empty() {
+                        self.recalc_stage.clone()
+                    } else {
+                        format!("{} — {}", self.recalc_stage, self.recalc_detail)
+                    };
+                    let mut right = format!("{}%", pct);
+                    if let Some(eta) = format_eta(self.recalc_started_at, self.recalc_frac) {
+                        right = format!("{}% · {}", pct, eta);
+                    }
+                    render_progress_bar(ui, self.recalc_frac, &left, &right, p.progress_fill_alt);
+                }
+
                 if self.batch_running {
                     ui.add_space(6.0);
                     let frac = if self.batch_total > 0 {
@@ -794,7 +908,12 @@ impl eframe::App for UmaBestApp {
                     } else {
                         0.0
                     };
-                    ui.add(egui::ProgressBar::new(frac).text(&self.batch_msg).desired_height(16.0));
+                    let pct = (frac * 100.0).round() as i32;
+                    let mut right = format!("{}/{} ({}%)", self.batch_done, self.batch_total, pct);
+                    if let Some(eta) = format_eta(self.batch_started_at, frac) {
+                        right.push_str(&format!(" · {}", eta));
+                    }
+                    render_progress_bar(ui, frac, &self.batch_msg, &right, p.progress_fill);
                 }
 
                 ui.add_space(6.0);
@@ -804,6 +923,12 @@ impl eframe::App for UmaBestApp {
                 let mut hdr_batch = false;
                 let mut hdr_dump = false;
                 let batch_running = self.batch_running;
+                let recalc_running = self.recalc_running;
+                let recalc_btn_label = if recalc_running {
+                    i18n::t("app.btn.recalculating")
+                } else {
+                    i18n::t("app.btn.recalculate")
+                };
                 let tabs_list = [
                     (ActiveTab::Plan, "tab.plan"),
                     (ActiveTab::Current, "tab.current"),
@@ -818,7 +943,7 @@ impl eframe::App for UmaBestApp {
                         ui,
                         36.0,
                         |ui| {
-                            if btn_secondary_lg(ui, &i18n::t("app.btn.recalculate")).clicked() {
+                            if btn_secondary_lg_enabled(ui, !recalc_running, &recalc_btn_label).clicked() {
                                 hdr_recalc = true;
                             }
                             if btn_accent2_lg(ui, !batch_running, &i18n::t("app.btn.find_all_legacies")).clicked() {
@@ -854,7 +979,7 @@ impl eframe::App for UmaBestApp {
                     });
                     ui.add_space(6.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn_secondary_lg(ui, &i18n::t("app.btn.recalculate")).clicked() {
+                        if btn_secondary_lg_enabled(ui, !recalc_running, &recalc_btn_label).clicked() {
                             hdr_recalc = true;
                         }
                         if btn_accent2_lg(ui, !batch_running, &i18n::t("app.btn.find_all_legacies")).clicked() {
@@ -866,7 +991,7 @@ impl eframe::App for UmaBestApp {
                     });
                 }
                 if hdr_recalc {
-                    self.core.reload_data(false);
+                    self.reload_data_async(false);
                     self.show_toast(i18n::t("toast.recalculated"));
                 }
                 if hdr_batch {
@@ -959,19 +1084,34 @@ impl UmaBestApp {
             stat_card(
                 &mut cols[0],
                 &i18n::t("plan.kpi.expected_score"),
-                &fmt_num(self.core.plan.total_expected_tt_score),
+                &format!("~{}", fmt_num(self.core.plan.total_expected_tt_score)),
                 p.accent_red_text,
-                Some(&format!(
-                    "Support +{}% · Opp +15% = ×{}",
-                    self.core.plan.support_bonus_pct, self.core.plan.team_score_multiplier
+                Some(&i18n::tf(
+                    "plan.kpi.support_formula",
+                    &[
+                        &self.core.plan.planned_team_rank,
+                        &fmt_num(self.core.plan.planned_team_rating as f64),
+                        &fmt_num(self.core.plan.expected_avg_tt_score),
+                        &format!("{:.2}", self.core.plan.support_bonus_pct),
+                        &format!("{:.1}", self.core.plan.opponent_bonus_pct),
+                    ],
                 )),
             );
             stat_card(
                 &mut cols[1],
                 &i18n::t("plan.kpi.current_team"),
-                &fmt_num(self.core.plan.current_team_tt_score),
+                &format!("~{}", fmt_num(self.core.plan.current_team_tt_score)),
                 p.text_primary,
-                Some(&i18n::tf("plan.kpi.base_score", &[&fmt_num(self.core.plan.current_base_score)])),
+                Some(&i18n::tf(
+                    "plan.kpi.base_score",
+                    &[
+                        &self.core.plan.current_team_rank,
+                        &fmt_num(self.core.plan.current_team_rating as f64),
+                        &fmt_num(self.core.plan.current_avg_tt_score),
+                        &format!("{:.2}", self.core.plan.support_bonus_pct),
+                        &format!("{:.1}", self.core.plan.current_opponent_bonus_pct),
+                    ],
+                )),
             );
             stat_card(
                 &mut cols[2],
@@ -1216,7 +1356,7 @@ impl UmaBestApp {
             self.core.config.selected_local_parent1.clear();
             self.core.config.selected_rental_parent2.clear();
             self.core.save_config();
-            self.core.recalculate_plan();
+            self.start_plan_recalc();
             self.show_toast(i18n::t("toast.pins_reset"));
         } else if let Some((sk, cid, was_pinned)) = pin_action {
             if was_pinned {
@@ -1225,13 +1365,13 @@ impl UmaBestApp {
                 self.core.config.pinned_slots.insert(sk, cid);
             }
             self.core.save_config();
-            self.core.recalculate_plan();
+            self.start_plan_recalc();
         } else if let Some(cid) = exclude_chara {
             if !self.core.config.excluded_chara_ids.contains(&cid) {
                 self.core.config.excluded_chara_ids.push(cid);
             }
             self.core.save_config();
-            self.core.recalculate_plan();
+            self.start_plan_recalc();
         }
 
         if let Some(sk) = open_slot {
@@ -1396,6 +1536,23 @@ impl UmaBestApp {
                                                     .size(14.5)
                                                     .color(p.accent_red_text),
                                             );
+                                            if run.score_breakdown.score_range_high > 0.0 {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(i18n::tf(
+                                                            "modal.sp_budget_range",
+                                                            &[
+                                                                &fmt_num(run.score_breakdown.score_range_low),
+                                                                &fmt_num(run.score_breakdown.score_range_high),
+                                                                &run.score_breakdown.estimated_sp_budget.to_string(),
+                                                            ],
+                                                        ))
+                                                        .size(11.0)
+                                                        .color(p.text_muted),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
                                         });
                                     });
                             });
@@ -1458,7 +1615,8 @@ impl UmaBestApp {
                                         bd_cell(&mut cols[2], &i18n::t("modal.bd.positioning"), &fmt_num(bd.good_positioning_pts), false);
                                         bd_cell(&mut cols[3], &i18n::t("modal.bd.start_time"), &fmt_num(bd.start_and_time_pts), false);
                                         bd_cell(&mut cols[4], &i18n::t("modal.bd.wit_ace"), &format!("{}% / +{}", bd.projected_wit_proc_pct, fmt_num(bd.ace_bonus_pts)), false);
-                                        bd_cell(&mut cols[5], &i18n::tf("modal.bd.total", &[&self.core.plan.team_score_multiplier.to_string()]), &fmt_num(bd.multiplied_total_pts), true);
+                                        let eff_mult = self.core.plan.team_score_multiplier + if run.is_ace { 0.10 } else { 0.0 };
+                                        bd_cell(&mut cols[5], &i18n::tf("modal.bd.total", &[&format!("{:.3}", eff_mult)]), &fmt_num(bd.multiplied_total_pts), true);
                                     });
 
                                     ui.add_space(8.0);
@@ -2155,6 +2313,23 @@ impl UmaBestApp {
                                                     .wrap(),
                                                 );
                                             }
+                                            if !sk.compat_note.is_empty() {
+                                                ui.add_space(3.0);
+                                                let note_col = if sk.is_sp_trap || sk.condition_pct < 50 {
+                                                    p.accent_red_text
+                                                } else {
+                                                    p.accent_green_text
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(format!("• {}", sk.compat_note))
+                                                            .strong()
+                                                            .size(11.5)
+                                                            .color(note_col),
+                                                    )
+                                                    .wrap(),
+                                                );
+                                            }
                                         });
 
                                     ui.add_space(5.0);
@@ -2202,6 +2377,24 @@ impl UmaBestApp {
                                             true,
                                         );
                                     });
+                                    ui.add_space(4.0);
+                                    let sp_val = if sk.is_own_unique || sk.total_sp_cost == 0 {
+                                        i18n::t("modal.skills.sp_free")
+                                    } else {
+                                        i18n::tf(
+                                            "modal.skills.sp_hint_note",
+                                            &[&sk.total_sp_cost.to_string(), &sk.hint_lv3_sp_cost.to_string()],
+                                        )
+                                    };
+                                    let eff_val = if sk.is_own_unique || sk.tt_per_100_sp == 0 {
+                                        format!("[{}]", sk.value_tier)
+                                    } else {
+                                        format!("{} [{}]", sk.tt_per_100_sp, sk.value_tier)
+                                    };
+                                    ui.columns(2, |cols| {
+                                        bd_cell(&mut cols[0], &i18n::t("modal.skills.col_sp"), &sp_val, false);
+                                        bd_cell(&mut cols[1], &i18n::t("modal.skills.col_eff"), &eff_val, !sk.is_sp_trap);
+                                    });
                                 });
                         });
 
@@ -2237,12 +2430,12 @@ impl UmaBestApp {
         if let Some(p1_id) = p1_change {
             self.core.config.selected_local_parent1.insert(slot_key.to_string(), p1_id);
             self.core.save_config();
-            self.core.recalculate_plan();
+            self.start_plan_recalc();
         }
         if let Some(p2_key) = p2_select {
             self.core.config.selected_rental_parent2.insert(slot_key.to_string(), p2_key);
             self.core.save_config();
-            self.core.recalculate_plan();
+            self.start_plan_recalc();
         }
         if do_search_slot && !self.slot_searching {
             self.slot_searching = true;
@@ -2435,7 +2628,12 @@ impl UmaBestApp {
         if self.enrich_running {
             ui.add_space(6.0);
             let frac = if self.enrich_total > 0 { (self.enrich_done as f32) / (self.enrich_total as f32) } else { 0.0 };
-            ui.add(egui::ProgressBar::new(frac).text(&self.enrich_msg));
+            let pct = (frac * 100.0).round() as i32;
+            let mut right = format!("{}/{} ({}%)", self.enrich_done, self.enrich_total, pct);
+            if let Some(eta) = format_eta(self.enrich_started_at, frac) {
+                right.push_str(&format!(" · {}", eta));
+            }
+            render_progress_bar(ui, frac, &self.enrich_msg, &right, p.progress_fill);
         }
 
         ui.add_space(8.0);
@@ -3042,14 +3240,14 @@ impl UmaBestApp {
             self.core.config.prefer_style_diversity = self.cfg_diversity;
             self.core.config.scenario_mode = self.cfg_scenario_mode.clone();
             self.core.save_config();
-            self.core.reload_data(paths_changed);
+            self.reload_data_async(paths_changed);
             self.cfg_save_msg = i18n::t("settings.saved_inline");
             self.show_toast(i18n::t("toast.settings_saved"));
         }
         if let Some(cid) = restore_chara {
             self.core.config.excluded_chara_ids.retain(|&x| x != cid);
             self.core.save_config();
-            self.core.recalculate_plan();
+            self.start_plan_recalc();
         }
     }
 
@@ -3687,6 +3885,62 @@ fn card_box(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
+fn format_eta(started: Option<Instant>, frac: f32) -> Option<String> {
+    let st = started?;
+    if frac <= 0.03 || frac >= 0.999 {
+        return None;
+    }
+    let elapsed = st.elapsed().as_secs_f32();
+    if elapsed < 1.0 {
+        return None;
+    }
+    let rem = (elapsed * (1.0 - frac) / frac).round().max(1.0) as u64;
+    if rem >= 60 {
+        let m = rem / 60;
+        let s = rem % 60;
+        Some(i18n::tf("opt.prog.eta_min", &[&m.to_string(), &s.to_string()]))
+    } else {
+        Some(i18n::tf("opt.prog.eta_sec", &[&rem.to_string()]))
+    }
+}
+
+fn render_progress_bar(
+    ui: &mut egui::Ui,
+    frac: f32,
+    left_text: &str,
+    right_text: &str,
+    fill_color: Color32,
+) {
+    let p = theme::palette();
+    let frac = frac.clamp(0.0, 1.0);
+    let w = ui.available_width().max(180.0);
+    let h = 24.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+
+    painter.rect_filled(rect, CornerRadius::same(7), p.progress_track_bg);
+    if frac > 0.0 {
+        let mut fill_rect = rect;
+        fill_rect.set_right(rect.left() + (rect.width() * frac).max(8.0).min(rect.width()));
+        painter.rect_filled(fill_rect, CornerRadius::same(7), fill_color);
+    }
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(1.25_f32, p.progress_border),
+        egui::StrokeKind::Inside,
+    );
+
+    let font = egui::FontId::proportional(11.5);
+    let left_pos = egui::pos2(rect.left() + 10.0, rect.center().y);
+    painter.text(left_pos, egui::Align2::LEFT_CENTER, left_text, font.clone(), p.progress_text);
+
+    if !right_text.is_empty() {
+        let right_pos = egui::pos2(rect.right() - 10.0, rect.center().y);
+        painter.text(right_pos, egui::Align2::RIGHT_CENTER, right_text, font, p.progress_text);
+    }
+}
+
 fn stat_card(ui: &mut egui::Ui, label: &str, value: &str, color: Color32, sub: Option<&str>) {
     let p = theme::palette();
     let min_w = (ui.available_width() - 28.0).max(0.0);
@@ -3896,14 +4150,14 @@ fn btn_secondary(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn btn_secondary_lg(ui: &mut egui::Ui, text: &str) -> egui::Response {
+fn btn_secondary_lg_enabled(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
     let p = theme::palette();
     let btn = egui::Button::new(RichText::new(text).strong().size(13.5).color(p.btn_sec_fg))
         .fill(p.btn_sec_bg)
         .stroke(Stroke::new(1.0_f32, p.btn_sec_border))
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(0.0, 34.0));
-    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+    ui.add_enabled(enabled, btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn btn_danger(ui: &mut egui::Ui, text: &str) -> egui::Response {
@@ -4129,7 +4383,12 @@ fn render_skill_pill(
                     }
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!("{}{}", sk.name, if sk.is_locked { " 🔒" } else { "" }))
+                            RichText::new(format!(
+                                "{}{}{}",
+                                sk.name,
+                                if sk.is_locked { " 🔒" } else { "" },
+                                if sk.is_sp_trap { " ⚠" } else { "" }
+                            ))
                                 .strong()
                                 .size(12.5)
                                 .color(fg),
@@ -4137,9 +4396,20 @@ fn render_skill_pill(
                         .truncate(),
                     );
                 });
+                let eff_line = if sk.tt_per_100_sp > 0 {
+                    format!(
+                        "[{}] {} SP · {}/100 · {}%",
+                        sk.value_tier, sk.total_sp_cost, sk.tt_per_100_sp, sk.reliability_pct
+                    )
+                } else {
+                    format!(
+                        "[{}] Free · {} · {}%",
+                        sk.value_tier, sk.skill_type_label, sk.reliability_pct
+                    )
+                };
                 ui.add(
                     egui::Label::new(
-                        RichText::new(format!("{} · {} · {}%", sk.skill_type_label, sk.source, sk.reliability_pct))
+                        RichText::new(eff_line)
                             .size(10.5)
                             .color(fg),
                     )
@@ -4149,11 +4419,23 @@ fn render_skill_pill(
         })
         .response;
 
+    let sp_tip = if sk.is_own_unique || sk.total_sp_cost == 0 {
+        i18n::t("modal.skills.sp_free")
+    } else {
+        i18n::tf("modal.skills.sp_hint_note", &[&sk.total_sp_cost.to_string(), &sk.hint_lv3_sp_cost.to_string()])
+    };
     let click = ui
         .interact(resp.rect, ui.next_auto_id(), egui::Sense::click())
         .on_hover_text(i18n::tf(
             "modal.skills.hover_tip",
-            &[&sk.name, &sk.skill_type_label, &sk.source, &sk.reliability_pct.to_string()],
+            &[
+                &sk.name,
+                &sk.skill_type_label,
+                &sk.source,
+                &sp_tip,
+                &sk.tt_per_100_sp.to_string(),
+                &sk.reliability_pct.to_string(),
+            ],
         ))
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = click.hovered();
