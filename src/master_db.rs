@@ -11,11 +11,45 @@ use winreg::RegKey;
 const MILESTONE_LEVELS: [i32; 11] = [1, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50];
 const EMBEDDED_EVENT_SKILLS_JSON: &str = include_str!("../assets/support_event_skills.json");
 
-pub fn find_master_db_path(configured_path: &str, app_dir: &Path) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if !configured_path.trim().is_empty() {
-        candidates.push(PathBuf::from(configured_path.trim()));
+pub fn select_newest_existing_file(candidates: Vec<PathBuf>) -> Option<PathBuf> {
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut best: Option<(std::time::SystemTime, u64, PathBuf)> = None;
+    for path in candidates {
+        if !path.is_file() {
+            continue;
+        }
+        let key = fs::canonicalize(&path)
+            .unwrap_or_else(|_| path.clone())
+            .to_string_lossy()
+            .to_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        let len = meta.len();
+        let is_better = match &best {
+            None => true,
+            Some((b_time, b_len, _)) => mtime > *b_time || (mtime == *b_time && len > *b_len),
+        };
+        if is_better {
+            best = Some((mtime, len, path));
+        }
     }
+    best.map(|(_, _, p)| p)
+}
+
+pub fn find_master_db_path(configured_path: &str, app_dir: &Path) -> Option<PathBuf> {
+    if !configured_path.trim().is_empty() {
+        let cfg = PathBuf::from(configured_path.trim());
+        if cfg.is_file() {
+            return Some(cfg);
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
     candidates.push(app_dir.join("master.mdb"));
 
     if let Ok(hkcu) = RegKey::predef(HKEY_CURRENT_USER).open_subkey("Software\\Valve\\Steam") {
@@ -64,7 +98,7 @@ pub fn find_master_db_path(configured_path: &str, app_dir: &Path) -> Option<Path
         candidates.push(up.join(r"AppData\LocalLow\Cygames\umamusume\master\master.mdb"));
     }
 
-    candidates.into_iter().find(|p| p.is_file())
+    select_newest_existing_file(candidates)
 }
 
 pub fn load_master_db(configured_path: &str, app_dir: &Path) -> MasterData {
@@ -1117,5 +1151,36 @@ fn add_effect_f(s: &mut ComputedSupportStats, typ: i32, v: f64) {
         30 => s.skill_point_bonus += v,
         31 => s.wit_friend_recovery += v,
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn find_master_db_picks_newest_file_over_stale_copy() {
+        let tmp = std::env::temp_dir().join(format!("umabest_mdb_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let old_file = tmp.join("old_master.mdb");
+        let new_file = tmp.join("new_master.mdb");
+        {
+            let f_old = fs::File::create(&old_file).unwrap();
+            let _ = f_old.set_modified(SystemTime::now() - Duration::from_secs(3600));
+            let f_new = fs::File::create(&new_file).unwrap();
+            let _ = f_new.set_modified(SystemTime::now());
+        }
+
+        let picked = select_newest_existing_file(vec![old_file.clone(), new_file.clone()]);
+        assert_eq!(picked, Some(new_file.clone()));
+
+        // Explicit configured path always takes priority over newest auto-discovery
+        let explicit = find_master_db_path(&old_file.to_string_lossy(), &tmp);
+        assert_eq!(explicit, Some(old_file));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

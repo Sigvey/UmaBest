@@ -205,11 +205,15 @@ pub fn init_i18n_early(app_dir: &Path) {
 }
 
 fn resolve_umadump_dir(config: &AppConfig, app_dir: &Path) -> PathBuf {
-    if !config.umadump_dir.trim().is_empty() {
-        PathBuf::from(config.umadump_dir.trim())
-    } else {
-        app_dir.join("umadump")
+    let fallback = app_dir.join("umadump");
+    let cfg = config.umadump_dir.trim();
+    if !cfg.is_empty() {
+        let p = PathBuf::from(cfg);
+        if p.is_dir() || !fallback.is_dir() {
+            return p;
+        }
     }
+    fallback
 }
 
 fn sort_account_collections(acc: &mut AccountData) {
@@ -535,21 +539,48 @@ impl UmaBestApp {
             return Err(i18n::t("install.err_not_exe"));
         }
 
-        let target_dir = resolve_umadump_dir(&self.core.config, &self.core.app_dir);
-        let td_str = target_dir.display().to_string();
-        fs::create_dir_all(&target_dir).map_err(|e| i18n::tf("install.err_mkdir", &[&td_str, &e.to_string()]))?;
-        let dst_path = target_dir.join("umadump.exe");
+        let already_installed = self.current_dump_status().exe_found;
+        let src_dir = src_path.parent();
+        let src_has_umadump_context = src_dir.is_some_and(|dir| {
+            let folder_matches = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with("umadump"));
+            let has_dump_files = [
+                "config.json",
+                "card_data.json",
+                "support_card_data.json",
+                "trained_chara_data.json",
+                "friend_data.json",
+            ]
+            .iter()
+            .any(|f| dir.join(f).is_file());
+            folder_matches || has_dump_files
+        });
 
-        let same_file = match (fs::canonicalize(src_path), fs::canonicalize(&dst_path)) {
-            (Ok(a), Ok(b)) => a == b,
-            _ => false,
+        let (final_exe, final_dir, toast_key) = if already_installed || src_has_umadump_context {
+            let exe = src_path.to_path_buf();
+            let dir = src_dir
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| self.core.app_dir.join("umadump"));
+            (exe, dir, "install.ok_linked")
+        } else {
+            let target_dir = self.core.app_dir.join("umadump");
+            let td_str = target_dir.display().to_string();
+            fs::create_dir_all(&target_dir).map_err(|e| i18n::tf("install.err_mkdir", &[&td_str, &e.to_string()]))?;
+            let dst_path = target_dir.join("umadump.exe");
+            let same_file = match (fs::canonicalize(src_path), fs::canonicalize(&dst_path)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
+            };
+            if !same_file {
+                fs::copy(src_path, &dst_path).map_err(|e| i18n::tf("install.err_copy", &[&e.to_string()]))?;
+            }
+            (dst_path, target_dir, "install.ok")
         };
-        if !same_file {
-            fs::copy(src_path, &dst_path).map_err(|e| i18n::tf("install.err_copy", &[&e.to_string()]))?;
-        }
 
-        let dst_str = dst_path.to_string_lossy().into_owned();
-        let dir_str = target_dir.to_string_lossy().into_owned();
+        let dst_str = final_exe.to_string_lossy().into_owned();
+        let dir_str = final_dir.to_string_lossy().into_owned();
         self.core.config.umadump_exe_path = dst_str.clone();
         self.core.config.umadump_dir = dir_str.clone();
         self.core.save_config();
@@ -558,7 +589,7 @@ impl UmaBestApp {
         self.reload_data_async(false);
         self.sync_config_fields();
 
-        Ok(i18n::tf("install.ok", &[&dst_str]))
+        Ok(i18n::tf(toast_key, &[&dst_str]))
     }
 
     fn switch_language(&mut self, ctx: &egui::Context, code: &str) {
@@ -4404,6 +4435,16 @@ impl UmaBestApp {
                 ui.add_space(4.0);
                 ui.label(i18n::t("settings.master_path"));
                 ui.add(egui::TextEdit::singleline(&mut self.cfg_master).desired_width(ui.available_width()));
+                if !self.core.master.master_path.is_empty() {
+                    let active_txt = i18n::tf(
+                        "settings.master_active",
+                        &[
+                            &self.core.master.master_path,
+                            &self.core.master.scenarios.len().to_string(),
+                        ],
+                    );
+                    ui.add(egui::Label::new(RichText::new(active_txt).size(11.0).color(p.text_muted)).wrap());
+                }
                 ui.add_space(4.0);
                 ui.label(i18n::t("settings.umadump_dir"));
                 ui.add(egui::TextEdit::singleline(&mut self.cfg_umadump_dir).desired_width(ui.available_width()));

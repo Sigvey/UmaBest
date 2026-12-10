@@ -661,6 +661,8 @@
     "friends.empty_hint_title": "Following list not loaded — friend_data.json missing or empty",
     "friends.empty_hint_body": "Umamusume does not load your Following list into memory on the Home screen. To export Following via umadump: 1) Open Menu → Friends → Following in-game; 2) Click Run Dump below (or keep Daemon mode active).",
     "friends.refresh_hint": "Tip: to refresh Following on your next dump, open Menu → Friends → Following in-game before running umadump.",
-    "dump.friends_hint": "To include Following (friend_data.json), open Menu → Friends → Following in-game first — otherwise the game keeps it unloaded in memory."
+    "dump.friends_hint": "To include Following (friend_data.json), open Menu → Friends → Following in-game first — otherwise the game keeps it unloaded in memory.",
+    "install.ok_linked": "umadump.exe path updated: {0}",
+    "settings.master_active": "Active DB: {0} (scenarios: {1})"
   }
 }
