@@ -126,6 +126,7 @@ fn configure_theme(ctx: &egui::Context) {
 
     v.selection.bg_fill = Color32::from_rgba_unmultiplied(16, 185, 129, 75);
     v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(52, 211, 153));
+    v.override_text_color = Some(Color32::from_rgb(226, 232, 240));
 
     style.visuals = v;
     style.spacing.button_padding = Vec2::new(11.0, 5.5);
@@ -133,7 +134,9 @@ fn configure_theme(ctx: &egui::Context) {
     style.spacing.window_margin = Margin::same(14);
     style.spacing.scroll = egui::style::ScrollStyle::solid();
 
-    ctx.set_style(style);
+    ctx.set_theme(egui::ThemePreference::Dark);
+    ctx.set_style_of(egui::Theme::Dark, style.clone());
+    ctx.set_style_of(egui::Theme::Light, style);
 }
 
 fn run_self_test(out_path: &str, app_dir: PathBuf) {
