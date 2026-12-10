@@ -255,6 +255,13 @@
     "settings.excluded_title": "Excluded Trainees",
     "settings.excluded_none": "No excluded trainees.",
     "settings.excluded_restore": "↺ {0} (#{1} — restore)",
+    "settings.theme_title": "Theme",
+    "theme.dark": "Dark",
+    "theme.light": "Light",
+    "theme.switch_to_light": "Switch to Light Theme",
+    "theme.switch_to_dark": "Switch to Dark Theme",
+    "toast.theme_changed": "Theme: {0}",
+    "lang.switch_tooltip": "Language: {0} (click to switch)",
 
     "wizard.title": "UmaBest First-Time Setup",
     "wizard.subtitle": "Quick setup for a new device — takes less than a minute.",

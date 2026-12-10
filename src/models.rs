@@ -507,6 +507,7 @@ pub struct AppConfig {
     pub scenario_mode: String,
     pub onboarding_completed: bool,
     pub language: String,
+    pub theme: String,
 }
 
 impl Default for AppConfig {
@@ -526,6 +527,7 @@ impl Default for AppConfig {
             scenario_mode: "auto".to_string(),
             onboarding_completed: false,
             language: "ru".to_string(),
+            theme: "dark".to_string(),
         }
     }
 }

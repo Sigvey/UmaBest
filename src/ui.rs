@@ -4,6 +4,7 @@ use crate::img_cache::{ImageCache, ImageKey};
 use crate::master_db::load_master_db;
 use crate::models::*;
 use crate::optimizer::build_optimal_plan;
+use crate::theme::{self, ThemeMode};
 use crate::umadump_loader::load_account;
 use crate::umadump_runner::UmadumpRunner;
 use crate::umamoe::UmaMoeClient;
@@ -71,6 +72,7 @@ impl AppCore {
         };
         let config = load_or_create_config(&config_path);
         i18n::init(&app_dir, &data_root, &config.language);
+        theme::set_mode(ThemeMode::from_str(&config.theme));
 
         let cache_dir = data_root.join("cache");
         let _ = fs::create_dir_all(&cache_dir);
@@ -178,6 +180,7 @@ pub fn init_i18n_early(app_dir: &Path) {
     };
     let cfg = load_or_create_config(&config_path);
     i18n::init(app_dir, &data_root, &cfg.language);
+    theme::set_mode(ThemeMode::from_str(&cfg.theme));
 }
 
 fn resolve_umadump_dir(config: &AppConfig, app_dir: &Path) -> PathBuf {
@@ -280,6 +283,7 @@ impl Drop for UmaBestApp {
 impl UmaBestApp {
     pub fn new(app_dir: PathBuf, ctx: egui::Context) -> Self {
         let core = AppCore::load_from_disk(app_dir);
+        theme::apply_to_egui(&ctx, theme::current_mode());
         let logo_tex = image::load_from_memory(include_bytes!("../assets/logo.png"))
             .ok()
             .map(|img| {
@@ -408,6 +412,19 @@ impl UmaBestApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(i18n::t("app.window_title")));
             self.show_toast(i18n::tf("toast.lang_changed", &[&meta.name]));
         }
+    }
+
+    fn switch_theme(&mut self, ctx: &egui::Context, mode: ThemeMode) {
+        theme::set_mode(mode);
+        theme::apply_to_egui(ctx, mode);
+        self.core.config.theme = mode.as_str().to_string();
+        self.core.save_config();
+        let label = i18n::t(if mode == ThemeMode::Light {
+            "theme.light"
+        } else {
+            "theme.dark"
+        });
+        self.show_toast(i18n::tf("toast.theme_changed", &[&label]));
     }
 
     fn start_key_test(&mut self, raw_key: &str) {
@@ -651,6 +668,7 @@ impl UmaBestApp {
 impl eframe::App for UmaBestApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background(ctx);
+        let p = theme::palette();
 
         let dump_running = self.core.dumper.is_running();
         if dump_running || self.batch_running || self.enrich_running || self.slot_searching || self.borrow_searching {
@@ -661,12 +679,12 @@ impl eframe::App for UmaBestApp {
         egui::TopBottomPanel::top("topbar")
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(14, 21, 28))
+                    .fill(p.topbar_bg)
                     .inner_margin(Margin::symmetric(16, 10))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(31, 46, 61))),
+                    .stroke(Stroke::new(1.0_f32, p.border)),
             )
             .show(ctx, |ui| {
-                // Row 1: Brand + Primary Actions
+                // Row 1: Brand + Compact Utility Toggles (Language, Theme)
                 let hdr_sum = i18n::tf(
                     "app.header_summary",
                     &[
@@ -677,26 +695,17 @@ impl eframe::App for UmaBestApp {
                         &self.core.account.last_dump_time,
                     ],
                 );
-                let mut hdr_recalc = false;
-                let mut hdr_batch = false;
-                let mut hdr_dump = false;
                 let mut hdr_lang: Option<String> = None;
-                let batch_running = self.batch_running;
+                let mut hdr_theme: Option<ThemeMode> = None;
                 row_split_right(
                     ui,
                     40.0,
                     |ui| {
-                        if let Some(code) = render_lang_selector(ui, "top_lang_combo") {
+                        if let Some(code) = render_lang_selector(ui, "top_lang_btn") {
                             hdr_lang = Some(code);
                         }
-                        if btn_secondary(ui, &i18n::t("app.btn.recalculate")).clicked() {
-                            hdr_recalc = true;
-                        }
-                        if btn_amber_enabled(ui, !batch_running, &i18n::t("app.btn.find_all_legacies")).clicked() {
-                            hdr_batch = true;
-                        }
-                        if btn_primary(ui, &i18n::t("app.btn.dump")).clicked() {
-                            hdr_dump = true;
+                        if let Some(mode) = render_theme_toggle_btn(ui) {
+                            hdr_theme = Some(mode);
                         }
                     },
                     |ui| {
@@ -704,23 +713,23 @@ impl eframe::App for UmaBestApp {
                             ui.add(egui::Image::new((tex.id(), tex.size_vec2())).fit_to_exact_size(Vec2::new(40.0, 40.0)));
                         } else {
                             egui::Frame::new()
-                                .fill(Color32::from_rgb(16, 185, 129))
+                                .fill(p.accent_green)
                                 .corner_radius(CornerRadius::same(8))
                                 .inner_margin(Margin::symmetric(9, 6))
                                 .show(ui, |ui| {
-                                    ui.label(RichText::new("UB").strong().size(15.0).color(Color32::from_rgb(6, 33, 25)));
+                                    ui.label(RichText::new("UB").strong().size(15.0).color(p.accent_green_btn_fg));
                                 });
                         }
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("UmaBest").strong().size(17.0).color(Color32::WHITE));
-                                ui.label(RichText::new(i18n::t("app.brand_subtitle")).strong().size(12.0).color(Color32::from_rgb(52, 211, 153)));
+                                ui.label(RichText::new("UmaBest").strong().size(17.0).color(p.text_primary));
+                                ui.label(RichText::new(i18n::t("app.brand_subtitle")).strong().size(12.0).color(p.accent_green_text));
                             });
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(&hdr_sum)
                                         .size(11.5)
-                                        .color(Color32::from_rgb(140, 159, 179)),
+                                        .color(p.text_muted),
                                 )
                                 .truncate(),
                             );
@@ -730,16 +739,8 @@ impl eframe::App for UmaBestApp {
                 if let Some(code) = hdr_lang {
                     self.switch_language(ctx, &code);
                 }
-                if hdr_recalc {
-                    self.core.reload_data(false);
-                    self.show_toast(i18n::t("toast.recalculated"));
-                }
-                if hdr_batch {
-                    self.start_batch_search();
-                }
-                if hdr_dump {
-                    self.active_tab = ActiveTab::Dump;
-                    self.trigger_dump("once");
+                if let Some(mode) = hdr_theme {
+                    self.switch_theme(ctx, mode);
                 }
 
                 ui.add_space(6.0);
@@ -798,30 +799,88 @@ impl eframe::App for UmaBestApp {
 
                 ui.add_space(6.0);
 
-                // Row 3: Navigation Tabs
-                ui.horizontal_wrapped(|ui| {
-                    for (tab, label_key) in [
-                        (ActiveTab::Plan, "tab.plan"),
-                        (ActiveTab::Current, "tab.current"),
-                        (ActiveTab::Friends, "tab.friends"),
-                        (ActiveTab::Account, "tab.account"),
-                        (ActiveTab::Dump, "tab.dump"),
-                        (ActiveTab::Settings, "tab.settings"),
-                    ] {
-                        let selected = self.active_tab == tab;
-                        if tab_pill_btn(ui, &i18n::t(label_key), selected).clicked() {
-                            self.active_tab = tab;
-                            if tab == ActiveTab::Dump {
-                                self.dump_status_cache = None;
+                // Row 3: Navigation Tabs (Left) + Primary Actions (Right)
+                let mut hdr_recalc = false;
+                let mut hdr_batch = false;
+                let mut hdr_dump = false;
+                let batch_running = self.batch_running;
+                let tabs_list = [
+                    (ActiveTab::Plan, "tab.plan"),
+                    (ActiveTab::Current, "tab.current"),
+                    (ActiveTab::Friends, "tab.friends"),
+                    (ActiveTab::Account, "tab.account"),
+                    (ActiveTab::Dump, "tab.dump"),
+                    (ActiveTab::Settings, "tab.settings"),
+                ];
+
+                if ui.available_width() >= 1180.0 {
+                    row_split_right(
+                        ui,
+                        36.0,
+                        |ui| {
+                            if btn_secondary_lg(ui, &i18n::t("app.btn.recalculate")).clicked() {
+                                hdr_recalc = true;
+                            }
+                            if btn_accent2_lg(ui, !batch_running, &i18n::t("app.btn.find_all_legacies")).clicked() {
+                                hdr_batch = true;
+                            }
+                            if btn_primary_lg(ui, &i18n::t("app.btn.dump")).clicked() {
+                                hdr_dump = true;
+                            }
+                        },
+                        |ui| {
+                            for (tab, label_key) in tabs_list {
+                                let selected = self.active_tab == tab;
+                                if tab_pill_btn(ui, &i18n::t(label_key), selected).clicked() {
+                                    self.active_tab = tab;
+                                    if tab == ActiveTab::Dump {
+                                        self.dump_status_cache = None;
+                                    }
+                                }
+                            }
+                        },
+                    );
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        for (tab, label_key) in tabs_list {
+                            let selected = self.active_tab == tab;
+                            if tab_pill_btn(ui, &i18n::t(label_key), selected).clicked() {
+                                self.active_tab = tab;
+                                if tab == ActiveTab::Dump {
+                                    self.dump_status_cache = None;
+                                }
                             }
                         }
-                    }
-                });
+                    });
+                    ui.add_space(6.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if btn_secondary_lg(ui, &i18n::t("app.btn.recalculate")).clicked() {
+                            hdr_recalc = true;
+                        }
+                        if btn_accent2_lg(ui, !batch_running, &i18n::t("app.btn.find_all_legacies")).clicked() {
+                            hdr_batch = true;
+                        }
+                        if btn_primary_lg(ui, &i18n::t("app.btn.dump")).clicked() {
+                            hdr_dump = true;
+                        }
+                    });
+                }
+                if hdr_recalc {
+                    self.core.reload_data(false);
+                    self.show_toast(i18n::t("toast.recalculated"));
+                }
+                if hdr_batch {
+                    self.start_batch_search();
+                }
+                if hdr_dump {
+                    self.active_tab = ActiveTab::Dump;
+                    self.trigger_dump("once");
+                }
             });
 
         // Main Content
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(Color32::from_rgb(11, 17, 22)).inner_margin(Margin::same(16)))
+            .frame(egui::Frame::new().fill(p.panel_bg).inner_margin(Margin::same(16)))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
@@ -870,12 +929,12 @@ impl eframe::App for UmaBestApp {
                     .anchor(egui::Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
                     .show(ctx, |ui| {
                         egui::Frame::new()
-                            .fill(Color32::from_rgb(30, 41, 59))
-                            .stroke(Stroke::new(1.2_f32, Color32::from_rgb(16, 185, 129)))
+                            .fill(p.card_bg)
+                            .stroke(Stroke::new(1.2_f32, p.accent_green))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::symmetric(14, 10))
                             .show(ui, |ui| {
-                                ui.label(RichText::new(msg).strong().color(Color32::WHITE));
+                                ui.label(RichText::new(msg).strong().color(p.text_primary));
                             });
                     });
                 ctx.request_repaint_after(Duration::from_millis(250));
@@ -888,6 +947,7 @@ impl eframe::App for UmaBestApp {
 
 impl UmaBestApp {
     fn render_plan_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p = theme::palette();
         let mut open_slot: Option<String> = None;
         let mut pin_action: Option<(String, i32, bool)> = None;
         let mut exclude_chara: Option<i32> = None;
@@ -900,7 +960,7 @@ impl UmaBestApp {
                 &mut cols[0],
                 &i18n::t("plan.kpi.expected_score"),
                 &fmt_num(self.core.plan.total_expected_tt_score),
-                Color32::from_rgb(245, 158, 11),
+                p.accent_red_text,
                 Some(&format!(
                     "Support +{}% · Opp +15% = ×{}",
                     self.core.plan.support_bonus_pct, self.core.plan.team_score_multiplier
@@ -910,14 +970,14 @@ impl UmaBestApp {
                 &mut cols[1],
                 &i18n::t("plan.kpi.current_team"),
                 &fmt_num(self.core.plan.current_team_tt_score),
-                Color32::WHITE,
+                p.text_primary,
                 Some(&i18n::tf("plan.kpi.base_score", &[&fmt_num(self.core.plan.current_base_score)])),
             );
             stat_card(
                 &mut cols[2],
                 &i18n::t("plan.kpi.gain_potential"),
                 &format!("{}{}", if gain >= 0.0 { "+" } else { "" }, fmt_num(gain)),
-                Color32::from_rgb(16, 185, 129),
+                p.accent_green_text,
                 Some(&if self.core.account.is_loaded {
                     i18n::t("plan.kpi.gain_vs_veterans")
                 } else {
@@ -938,12 +998,12 @@ impl UmaBestApp {
         for w in &self.core.plan.warnings {
             ui.add_space(6.0);
             egui::Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(245, 158, 11, 30))
-                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(245, 158, 11)))
+                .fill(p.accent_red_soft_bg)
+                .stroke(Stroke::new(1.0_f32, p.accent_red))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
-                    ui.add(egui::Label::new(RichText::new(w).color(Color32::from_rgb(252, 211, 77))).wrap());
+                    ui.add(egui::Label::new(RichText::new(w).color(p.accent_red_text)).wrap());
                 });
         }
 
@@ -951,13 +1011,13 @@ impl UmaBestApp {
             ui.add_space(12.0);
             let ds = self.current_dump_status();
             card_box(ui, |ui| {
-                ui.label(RichText::new(i18n::t("plan.welcome.title")).strong().size(18.0).color(Color32::WHITE));
+                ui.label(RichText::new(i18n::t("plan.welcome.title")).strong().size(18.0).color(p.text_primary));
                 ui.add_space(4.0);
                 ui.add(
                     egui::Label::new(
                         RichText::new(i18n::t("plan.welcome.desc"))
                             .size(13.0)
-                            .color(Color32::from_rgb(180, 194, 208)),
+                            .color(p.text_secondary),
                     )
                     .wrap(),
                 );
@@ -970,12 +1030,12 @@ impl UmaBestApp {
                 ui.label(
                     RichText::new(i18n::tf("plan.welcome.step1", &[&step1_state]))
                         .size(12.5)
-                        .color(if ds.exe_found { Color32::from_rgb(110, 231, 183) } else { Color32::from_rgb(252, 211, 77) }),
+                        .color(if ds.exe_found { p.accent_green_text } else { p.accent_red_text }),
                 );
                 ui.label(
                     RichText::new(i18n::t("plan.welcome.step2"))
                         .size(12.5)
-                        .color(Color32::from_rgb(180, 194, 208)),
+                        .color(p.text_secondary),
                 );
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
@@ -1000,24 +1060,20 @@ impl UmaBestApp {
                         ui.label(
                             RichText::new(i18n::tf("plan.cat_sum", &[&fmt_num(cat.total_category_score)]))
                                 .strong()
-                                .color(Color32::from_rgb(245, 158, 11)),
+                                .color(p.accent_red_text),
                         );
                     },
                     |ui| {
-                        ui.label(RichText::new(&cat.category_name_ru).strong().size(16.0).color(Color32::WHITE));
+                        ui.label(RichText::new(&cat.category_name_ru).strong().size(16.0).color(p.text_primary));
                     },
                 );
                 ui.separator();
                 ui.columns(cat.runners.len().max(1), |cols| {
                     for (idx, run) in cat.runners.iter().enumerate() {
                         let ui = &mut cols[idx];
-                        let border_col = if run.is_ace {
-                            Color32::from_rgba_unmultiplied(245, 158, 11, 160)
-                        } else {
-                            Color32::from_rgb(31, 46, 61)
-                        };
+                        let border_col = if run.is_ace { p.accent_red } else { p.border };
                         egui::Frame::new()
-                            .fill(Color32::from_rgb(14, 22, 29))
+                            .fill(p.subcard_bg)
                             .stroke(Stroke::new(1.0_f32, border_col))
                             .corner_radius(CornerRadius::same(10))
                             .inner_margin(Margin::same(10))
@@ -1034,15 +1090,15 @@ impl UmaBestApp {
                                         }
                                     });
                                     ui.allocate_ui_with_layout(Vec2::new(text_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                                        ui.add(egui::Label::new(RichText::new(&run.name).strong().size(13.5).color(Color32::WHITE)).wrap());
+                                        ui.add(egui::Label::new(RichText::new(&run.name).strong().size(13.5).color(p.text_primary)).wrap());
                                         ui.horizontal_wrapped(|ui| {
                                             if run.is_ace {
-                                                color_pill(ui, &i18n::t("plan.runner.ace"), Color32::from_rgb(70, 48, 18), Color32::from_rgb(251, 191, 36));
+                                                color_pill(ui, &i18n::t("plan.runner.ace"), p.accent_red_pill_bg, p.accent_red_text);
                                             }
                                             render_scenario_badge(ui, run.scenario_id, &run.scenario_short_name);
-                                            color_pill(ui, &run.style_name, Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
+                                            color_pill(ui, &run.style_name, p.pill_blue_bg, p.pill_blue_fg);
                                             if run.is_pinned {
-                                                color_pill(ui, "PIN", Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                                color_pill(ui, "PIN", p.accent_green_pill_bg, p.accent_green_text);
                                             }
                                         });
                                     });
@@ -1056,7 +1112,7 @@ impl UmaBestApp {
                                             RichText::new(fmt_num(run.expected_tt_score))
                                                 .strong()
                                                 .size(13.5)
-                                                .color(Color32::from_rgb(251, 191, 36)),
+                                                .color(p.accent_red_text),
                                         );
                                     },
                                     |ui| {
@@ -1073,7 +1129,7 @@ impl UmaBestApp {
                                                     ],
                                                 ))
                                                 .size(11.5)
-                                                .color(Color32::from_rgb(140, 159, 179)),
+                                                .color(p.text_muted),
                                             )
                                             .truncate(),
                                         );
@@ -1093,9 +1149,9 @@ impl UmaBestApp {
                                     .map(|b| b.name.as_str())
                                     .unwrap_or("—");
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.label(RichText::new(format!("Borrow: {}", borrow_str)).size(11.5).color(Color32::from_rgb(180, 194, 208)));
+                                    ui.label(RichText::new(format!("Borrow: {}", borrow_str)).size(11.5).color(p.text_secondary));
                                     if run.deck.borrow_card.as_ref().is_some_and(|b| b.borrow_in_friends) {
-                                        color_pill(ui, &i18n::t("plan.runner.in_friends"), Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                        color_pill(ui, &i18n::t("plan.runner.in_friends"), p.accent_green_pill_bg, p.accent_green_text);
                                     }
                                 });
 
@@ -1103,7 +1159,7 @@ impl UmaBestApp {
                                     .parents
                                     .parent_1
                                     .as_ref()
-                                    .map(|p| format!("{} (Aff {})", p.name, p.affinity_to_trainee))
+                                    .map(|par| format!("{} (Aff {})", par.name, par.affinity_to_trainee))
                                     .unwrap_or_else(|| i18n::t("plan.runner.no_veteran"));
                                 let p2_txt = if let Some(sel) = &run.parents.selected_rental_parent_2 {
                                     format!(
@@ -1127,8 +1183,8 @@ impl UmaBestApp {
                                         ],
                                     )
                                 };
-                                ui.add(egui::Label::new(RichText::new(format!("P1: {}", p1_txt)).size(11.5).color(Color32::from_rgb(140, 159, 179))).wrap());
-                                ui.add(egui::Label::new(RichText::new(format!("P2: {}", p2_txt)).size(11.5).color(Color32::from_rgb(140, 159, 179))).wrap());
+                                ui.add(egui::Label::new(RichText::new(format!("P1: {}", p1_txt)).size(11.5).color(p.text_muted)).wrap());
+                                ui.add(egui::Label::new(RichText::new(format!("P2: {}", p2_txt)).size(11.5).color(p.text_muted)).wrap());
 
                                 ui.add_space(6.0);
                                 ui.horizontal_wrapped(|ui| {
@@ -1190,6 +1246,7 @@ impl UmaBestApp {
     }
 
     fn render_runner_modal(&mut self, ctx: &egui::Context, slot_key: &str) {
+        let p = theme::palette();
         let Some(run) = self.find_runner(slot_key).cloned() else {
             self.modal_slot_key = None;
             return;
@@ -1223,7 +1280,7 @@ impl UmaBestApp {
             .show(ctx, |ui| {
                 ui.set_min_size(screen.size());
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                ui.painter().rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(4, 8, 13, 175));
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, p.backdrop);
                 if resp.clicked() {
                     close_modal = true;
                 }
@@ -1240,8 +1297,8 @@ impl UmaBestApp {
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(13, 20, 27))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 66, 88)))
+                    .fill(p.modal_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border_strong))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::same(14)),
             )
@@ -1260,9 +1317,9 @@ impl UmaBestApp {
                         }
                     },
                     |ui| {
-                        ui.add(egui::Label::new(RichText::new(&run.name).strong().size(18.0).color(Color32::WHITE)).truncate());
+                        ui.add(egui::Label::new(RichText::new(&run.name).strong().size(18.0).color(p.text_primary)).truncate());
                         if run.is_ace {
-                            color_pill(ui, "ACE +10%", Color32::from_rgb(70, 48, 18), Color32::from_rgb(251, 191, 36));
+                            color_pill(ui, &i18n::t("plan.runner.ace"), p.accent_red_pill_bg, p.accent_red_text);
                         }
                         render_scenario_badge(ui, run.scenario_id, &run.scenario_short_name);
                         ui.add(
@@ -1274,7 +1331,7 @@ impl UmaBestApp {
                                     fmt_num(run.expected_tt_score)
                                 ))
                                 .size(12.5)
-                                .color(Color32::from_rgb(140, 159, 179)),
+                                .color(p.text_muted),
                             )
                             .truncate(),
                         );
@@ -1299,8 +1356,8 @@ impl UmaBestApp {
                             // Left portrait column
                             ui.allocate_ui_with_layout(Vec2::new(left_col_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                                 egui::Frame::new()
-                                    .fill(Color32::from_rgb(16, 28, 38))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(31, 46, 61)))
+                                    .fill(p.subcard_bg)
+                                    .stroke(Stroke::new(1.0_f32, p.border))
                                     .corner_radius(CornerRadius::same(10))
                                     .inner_margin(Margin::same(12))
                                     .show(ui, |ui| {
@@ -1315,12 +1372,12 @@ impl UmaBestApp {
                                             }
                                             ui.add_space(6.0);
                                             ui.horizontal_wrapped(|ui| {
-                                                color_pill(ui, &run.style_name, Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
+                                                color_pill(ui, &run.style_name, p.pill_blue_bg, p.pill_blue_fg);
                                                 color_pill(
                                                     ui,
                                                     &format!("★{} · Pot. Lv{}", run.rarity, run.talent_level),
-                                                    Color32::from_rgb(30, 41, 52),
-                                                    Color32::WHITE,
+                                                    p.pill_neutral_bg,
+                                                    p.pill_neutral_fg,
                                                 );
                                             });
                                             ui.add_space(4.0);
@@ -1329,7 +1386,7 @@ impl UmaBestApp {
                                                 egui::Label::new(
                                                     RichText::new(i18n::tf("modal.growth", &[g_txt]))
                                                         .size(11.5)
-                                                        .color(Color32::from_rgb(140, 159, 179)),
+                                                        .color(p.text_muted),
                                                 )
                                                 .wrap(),
                                             );
@@ -1337,7 +1394,7 @@ impl UmaBestApp {
                                                 RichText::new(i18n::tf("modal.tt_score", &[&fmt_num(run.expected_tt_score)]))
                                                     .strong()
                                                     .size(14.5)
-                                                    .color(Color32::from_rgb(251, 191, 36)),
+                                                    .color(p.accent_red_text),
                                             );
                                         });
                                     });
@@ -1358,17 +1415,17 @@ impl UmaBestApp {
                                         _ => "Mile",
                                     };
                                     ui.horizontal_wrapped(|ui| {
-                                        ui.label(RichText::new(i18n::t("modal.label.surface")).size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                                        ui.label(RichText::new(i18n::t("modal.label.surface")).size(12.0).color(p.text_muted));
                                         apt_chip(ui, "Turf", ap.get("Turf").map(|s| s.as_str()).unwrap_or(&run.surface_apt), active_surf == "Turf");
                                         apt_chip(ui, "Dirt", ap.get("Dirt").map(|s| s.as_str()).unwrap_or(&run.surface_apt), active_surf == "Dirt");
                                         ui.add_space(6.0);
-                                        ui.label(RichText::new(i18n::t("modal.label.distance")).size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                                        ui.label(RichText::new(i18n::t("modal.label.distance")).size(12.0).color(p.text_muted));
                                         for d in ["Short", "Mile", "Medium", "Long"] {
                                             let lbl = if d == "Medium" { "Med" } else { d };
                                             apt_chip(ui, lbl, ap.get(d).map(|s| s.as_str()).unwrap_or("?"), active_dist == d);
                                         }
                                         ui.add_space(6.0);
-                                        ui.label(RichText::new(i18n::t("modal.label.style")).size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                                        ui.label(RichText::new(i18n::t("modal.label.style")).size(12.0).color(p.text_muted));
                                         for st in ["Front", "Pace", "Late", "End"] {
                                             apt_chip(ui, st, ap.get(st).map(|s| s.as_str()).unwrap_or("?"), run.style_name == st);
                                         }
@@ -1413,7 +1470,7 @@ impl UmaBestApp {
                                         ui.label(
                                             RichText::new(i18n::tf("modal.unique_reliability", &[&run.unique_reliability.to_string()]))
                                                 .size(12.0)
-                                                .color(Color32::from_rgb(140, 159, 179)),
+                                                .color(p.text_muted),
                                         );
                                     });
                                     if !run.build_notes.is_empty() {
@@ -1421,14 +1478,14 @@ impl UmaBestApp {
                                             egui::Label::new(
                                                 RichText::new(&run.build_notes)
                                                     .size(12.0)
-                                                    .color(Color32::from_rgb(140, 159, 179)),
+                                                    .color(p.text_muted),
                                             )
                                             .wrap(),
                                         );
                                     }
                                     if !run.awakening_unlock_items.is_empty() {
                                         ui.horizontal_wrapped(|ui| {
-                                            ui.label(RichText::new(i18n::t("modal.awakening_unlocks")).size(12.0).color(Color32::from_rgb(252, 211, 77)));
+                                            ui.label(RichText::new(i18n::t("modal.awakening_unlocks")).size(12.0).color(p.accent_red_text));
                                             for aw in &run.awakening_unlock_items {
                                                 let lbl = format!("{} ({})", aw.name, aw.source);
                                                 if let Some(rect) = render_skill_chip_btn(ui, ctx, &mut self.img_cache, aw.icon_id, &lbl) {
@@ -1441,7 +1498,7 @@ impl UmaBestApp {
                                             egui::Label::new(
                                                 RichText::new(format!("★ {}", run.awakening_notes.join(" · ")))
                                                     .size(12.0)
-                                                    .color(Color32::from_rgb(252, 211, 77)),
+                                                    .color(p.accent_red_text),
                                             )
                                             .wrap(),
                                         );
@@ -1462,7 +1519,7 @@ impl UmaBestApp {
                                         egui::Label::new(
                                             RichText::new(i18n::tf("modal.deck.summary_line", &[&run.deck.deck_score.to_string()]))
                                                 .size(12.0)
-                                                .color(Color32::from_rgb(140, 159, 179)),
+                                                .color(p.text_muted),
                                         )
                                         .truncate(),
                                     );
@@ -1477,7 +1534,7 @@ impl UmaBestApp {
                                     egui::Label::new(
                                         RichText::new(&run.deck.scenario_bonus_summary)
                                             .size(12.0)
-                                            .color(Color32::from_rgb(140, 159, 179)),
+                                            .color(p.text_muted),
                                     )
                                     .wrap(),
                                 );
@@ -1487,7 +1544,7 @@ impl UmaBestApp {
                                     egui::Label::new(
                                         RichText::new(&run.scenario_reason)
                                             .size(12.0)
-                                            .color(Color32::from_rgb(140, 159, 179)),
+                                            .color(p.text_muted),
                                     )
                                     .wrap(),
                                 );
@@ -1498,16 +1555,8 @@ impl UmaBestApp {
                                 ui.columns(3, |cols| {
                                     for (idx, dc) in chunk.iter().enumerate() {
                                         let ui = &mut cols[idx];
-                                        let bg = if dc.is_borrow {
-                                            Color32::from_rgb(28, 25, 16)
-                                        } else {
-                                            Color32::from_rgb(14, 22, 29)
-                                        };
-                                        let brd = if dc.is_borrow {
-                                            Color32::from_rgba_unmultiplied(245, 158, 11, 160)
-                                        } else {
-                                            Color32::from_rgb(31, 46, 61)
-                                        };
+                                        let bg = if dc.is_borrow { p.borrow_card_bg } else { p.subcard_bg };
+                                        let brd = if dc.is_borrow { p.accent_red } else { p.border };
                                         egui::Frame::new()
                                             .fill(bg)
                                             .stroke(Stroke::new(1.0_f32, brd))
@@ -1532,25 +1581,25 @@ impl UmaBestApp {
                                                             ui.add(egui::Label::new(RichText::new(&dc.name).strong().size(12.5)).wrap());
                                                             ui.horizontal_wrapped(|ui| {
                                                                 if dc.is_borrow {
-                                                                    color_pill(ui, "BORROW", Color32::from_rgb(70, 48, 18), Color32::from_rgb(252, 211, 77));
+                                                                    color_pill(ui, "BORROW", p.accent_red_pill_bg, p.accent_red_text);
                                                                 } else {
-                                                                    color_pill(ui, &i18n::t("modal.deck.own_badge"), Color32::from_rgb(30, 41, 52), Color32::WHITE);
+                                                                    color_pill(ui, &i18n::t("modal.deck.own_badge"), p.pill_neutral_bg, p.pill_neutral_fg);
                                                                 }
                                                             });
                                                             let pips: String = (0..4).map(|k| if k < dc.limit_break { '♦' } else { '◇' }).collect();
                                                             ui.label(
                                                                 RichText::new(format!("{}  {}  Lv{} · {}", dc.rarity_label, pips, dc.level, dc.score))
                                                                     .size(11.5)
-                                                                    .color(Color32::from_rgb(251, 191, 36)),
+                                                                    .color(p.accent_red_text),
                                                             );
                                                             if !dc.scenario_bonus_note.is_empty() {
-                                                                color_pill(ui, &dc.scenario_bonus_note, Color32::from_rgb(46, 33, 74), Color32::from_rgb(221, 214, 254));
+                                                                color_pill(ui, &dc.scenario_bonus_note, p.pill_purple_bg, p.pill_purple_fg);
                                                             }
                                                             ui.add(
                                                                 egui::Label::new(
                                                                     RichText::new(&dc.reason)
                                                                         .size(11.0)
-                                                                        .color(Color32::from_rgb(140, 159, 179)),
+                                                                        .color(p.text_muted),
                                                                 )
                                                                 .wrap(),
                                                             );
@@ -1591,7 +1640,7 @@ impl UmaBestApp {
                                                             egui::Label::new(
                                                                 RichText::new(i18n::tf("modal.deck.borrow_friends", &[&dc.borrow_friends.join("; ")]))
                                                                     .size(11.5)
-                                                                    .color(Color32::from_rgb(110, 231, 183)),
+                                                                    .color(p.accent_green_text),
                                                             )
                                                             .wrap(),
                                                         );
@@ -1616,14 +1665,14 @@ impl UmaBestApp {
                                                             egui::Label::new(
                                                                 RichText::new(&self.borrow_status)
                                                                     .size(11.5)
-                                                                    .color(Color32::from_rgb(140, 159, 179)),
+                                                                    .color(p.text_muted),
                                                             )
                                                             .wrap(),
                                                         );
                                                         for h in self.borrow_holders.iter().take(8) {
                                                             ui.horizontal_wrapped(|ui| {
                                                                 if h.is_friend {
-                                                                    color_pill(ui, &i18n::t("modal.deck.friend_badge"), Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                                                    color_pill(ui, &i18n::t("modal.deck.friend_badge"), p.accent_green_pill_bg, p.accent_green_text);
                                                                 }
                                                                 let fol = if h.follower_num >= 0 { format!(" · Fol:{}", h.follower_num) } else { String::new() };
                                                                 ui.label(RichText::new(format!("{} · LB{}{}", h.trainer_name, h.limit_break, fol)).size(11.5));
@@ -1662,14 +1711,14 @@ impl UmaBestApp {
                                                 i18n::t("modal.scen.col.score"),
                                                 vs_hdr,
                                             ] {
-                                                ui.label(RichText::new(hdr).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                                                ui.label(RichText::new(hdr).strong().size(12.0).color(p.text_muted));
                                             }
                                             ui.end_row();
                                             for sc in &run.scenario_comparisons {
                                                 ui.horizontal(|ui| {
                                                     render_scenario_badge(ui, sc.scenario_id, &sc.short_name);
                                                     if sc.is_recommended {
-                                                        color_pill(ui, &i18n::t("modal.scen.selected"), Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                                        color_pill(ui, &i18n::t("modal.scen.selected"), p.accent_green_pill_bg, p.accent_green_text);
                                                     }
                                                 });
                                                 ui.label(RichText::new(&sc.deck_pattern).size(12.0));
@@ -1684,10 +1733,10 @@ impl UmaBestApp {
                                                 ui.label(RichText::new(format!("~{}", sc.skill_budget_count)).size(12.0));
                                                 ui.label(RichText::new(fmt_num(sc.expected_tt_score)).strong().size(12.0));
                                                 if sc.is_latest {
-                                                    ui.label(RichText::new(i18n::t("modal.scen.baseline")).size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                                                    ui.label(RichText::new(i18n::t("modal.scen.baseline")).size(12.0).color(p.text_muted));
                                                 } else {
                                                     let d = sc.diff_vs_latest.round() as i32;
-                                                    let col = if d > 0 { Color32::from_rgb(110, 231, 183) } else { Color32::from_rgb(252, 165, 165) };
+                                                    let col = if d > 0 { p.accent_green_text } else { p.error_text };
                                                     ui.label(RichText::new(format!("{}{}", if d >= 0 { "+" } else { "" }, d)).size(12.0).color(col));
                                                 }
                                                 ui.end_row();
@@ -1706,7 +1755,7 @@ impl UmaBestApp {
                                 ui.label(
                                     RichText::new(i18n::t("modal.skills.hint"))
                                         .size(11.5)
-                                        .color(Color32::from_rgb(140, 159, 179)),
+                                        .color(p.text_muted),
                                 );
                                 ui.add_space(8.0);
 
@@ -1764,13 +1813,13 @@ impl UmaBestApp {
                                         ui.add_space(6.0);
                                         ui.horizontal_wrapped(|ui| {
                                             for t in &p1.blue_tags {
-                                                color_pill(ui, t, Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
+                                                color_pill(ui, t, p.pill_blue_bg, p.pill_blue_fg);
                                             }
                                             for t in &p1.pink_tags {
-                                                color_pill(ui, t, Color32::from_rgb(66, 26, 48), Color32::from_rgb(249, 168, 212));
+                                                color_pill(ui, t, p.pill_pink_bg, p.pill_pink_fg);
                                             }
                                             for t in &p1.white_tags {
-                                                color_pill(ui, t, Color32::from_rgb(30, 41, 52), Color32::from_rgb(203, 213, 225));
+                                                color_pill(ui, t, p.pill_neutral_bg, p.pill_neutral_fg);
                                             }
                                         });
                                     }
@@ -1778,7 +1827,7 @@ impl UmaBestApp {
                                     ui.add(
                                         egui::Label::new(
                                             RichText::new(i18n::t("modal.legacy.no_veterans"))
-                                                .color(Color32::from_rgb(140, 159, 179)),
+                                                .color(p.text_muted),
                                         )
                                         .wrap(),
                                     );
@@ -1806,7 +1855,7 @@ impl UmaBestApp {
                                     },
                                 );
                                 let bp = &run.parents.ideal_parent_2;
-                                ui.add(egui::Label::new(RichText::new(&bp.note).size(12.0).color(Color32::from_rgb(140, 159, 179))).wrap());
+                                ui.add(egui::Label::new(RichText::new(&bp.note).size(12.0).color(p.text_muted)).wrap());
                                 let aff_suffix = if bp.recommended_parent_chars.is_empty() {
                                     String::new()
                                 } else {
@@ -1822,8 +1871,8 @@ impl UmaBestApp {
                                 );
                                 ui.add_space(4.0);
                                 egui::Frame::new()
-                                    .fill(Color32::from_rgb(9, 15, 21))
-                                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(31, 46, 61)))
+                                    .fill(p.inset_bg)
+                                    .stroke(Stroke::new(1.0_f32, p.border))
                                     .corner_radius(CornerRadius::same(6))
                                     .inner_margin(Margin::symmetric(8, 6))
                                     .show(ui, |ui| {
@@ -1836,7 +1885,7 @@ impl UmaBestApp {
                                                 }
                                             },
                                             |ui| {
-                                                ui.label(RichText::new(i18n::t("modal.legacy.uql_label")).size(10.5).color(Color32::from_rgb(140, 159, 179)));
+                                                ui.label(RichText::new(i18n::t("modal.legacy.uql_label")).size(10.5).color(p.text_muted));
                                             },
                                         );
                                         ui.add(
@@ -1844,7 +1893,7 @@ impl UmaBestApp {
                                                 RichText::new(&bp.uql_query)
                                                     .monospace()
                                                     .size(11.0)
-                                                    .color(Color32::from_rgb(167, 243, 208)),
+                                                    .color(p.uql_text),
                                             )
                                             .wrap(),
                                         );
@@ -1853,7 +1902,7 @@ impl UmaBestApp {
                                     egui::Label::new(
                                         RichText::new(&run.parents.search_status)
                                             .size(11.5)
-                                            .color(Color32::from_rgb(140, 159, 179)),
+                                            .color(p.text_muted),
                                     )
                                     .wrap(),
                                 );
@@ -1876,25 +1925,25 @@ impl UmaBestApp {
                                         let is_sel = c.candidate_key == best_key;
                                         ui.add_space(6.0);
                                         egui::Frame::new()
-                                            .fill(if is_sel { Color32::from_rgb(14, 30, 26) } else { Color32::from_rgb(14, 22, 29) })
+                                            .fill(if is_sel { p.selected_card_bg } else { p.subcard_bg })
                                             .stroke(Stroke::new(
                                                 1.0_f32,
-                                                if is_sel { Color32::from_rgb(16, 185, 129) } else { Color32::from_rgb(31, 46, 61) },
+                                                if is_sel { p.accent_green } else { p.border },
                                             ))
                                             .corner_radius(CornerRadius::same(8))
                                             .inner_margin(Margin::same(8))
                                             .show(ui, |ui| {
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.label(RichText::new(&c.main_name).strong());
-                                                    ui.label(RichText::new(format!("({})", c.trainer_name)).color(Color32::from_rgb(140, 159, 179)));
+                                                    ui.label(RichText::new(format!("({})", c.trainer_name)).color(p.text_muted));
                                                     if c.is_following_friend {
-                                                        color_pill(ui, &i18n::t("modal.legacy.friend_badge"), Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                                        color_pill(ui, &i18n::t("modal.legacy.friend_badge"), p.accent_green_pill_bg, p.accent_green_text);
                                                     }
                                                     color_pill(
                                                         ui,
                                                         &format!("{} {}", c.affinity_symbol, c.combined_affinity),
-                                                        Color32::from_rgb(70, 48, 18),
-                                                        Color32::from_rgb(245, 158, 11),
+                                                        p.accent_red_pill_bg,
+                                                        p.accent_red_text,
                                                     );
                                                     if btn_copy_chip(ui, &format!("ID: {}", c.account_id)).clicked() {
                                                         copy_req = Some((c.account_id.clone(), "Trainer ID"));
@@ -1910,16 +1959,16 @@ impl UmaBestApp {
                                                 });
                                                 ui.horizontal_wrapped(|ui| {
                                                     for t in &c.blue_tags {
-                                                        color_pill(ui, t, Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
+                                                        color_pill(ui, t, p.pill_blue_bg, p.pill_blue_fg);
                                                     }
                                                     for t in &c.pink_tags {
-                                                        color_pill(ui, t, Color32::from_rgb(66, 26, 48), Color32::from_rgb(249, 168, 212));
+                                                        color_pill(ui, t, p.pill_pink_bg, p.pill_pink_fg);
                                                     }
                                                     for t in &c.green_tags {
-                                                        color_pill(ui, t, Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                                        color_pill(ui, t, p.accent_green_pill_bg, p.accent_green_text);
                                                     }
                                                     for t in c.white_tags.iter().take(5) {
-                                                        color_pill(ui, t, Color32::from_rgb(30, 41, 52), Color32::from_rgb(203, 213, 225));
+                                                        color_pill(ui, t, p.pill_neutral_bg, p.pill_neutral_fg);
                                                     }
                                                 });
                                                 let fol = if c.follower_num >= 0 { c.follower_num.to_string() } else { "?".to_string() };
@@ -1929,7 +1978,7 @@ impl UmaBestApp {
                                                         &[&c.win_count.to_string(), &c.white_count.to_string(), &fol],
                                                     ))
                                                     .size(11.0)
-                                                    .color(Color32::from_rgb(140, 159, 179)),
+                                                    .color(p.text_muted),
                                                 );
                                             });
                                     }
@@ -1991,15 +2040,15 @@ impl UmaBestApp {
                         .fixed_pos(egui::pos2(pos_x, pos_y))
                         .show(ctx, |ui| {
                             egui::Frame::new()
-                                .fill(Color32::from_rgb(12, 20, 28))
-                                .stroke(Stroke::new(1.5_f32, Color32::from_rgb(52, 211, 153)))
+                                .fill(p.popover_bg)
+                                .stroke(Stroke::new(1.5_f32, p.accent_green))
                                 .corner_radius(CornerRadius::same(10))
                                 .inner_margin(Margin::same(12))
                                 .shadow(egui::epaint::Shadow {
                                     offset: [0, 6],
                                     blur: 16,
                                     spread: 0,
-                                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 160),
+                                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
                                 })
                                 .show(ui, |ui| {
                                     let inner_pop_w = (pop_w - 24.0).max(280.0);
@@ -2030,7 +2079,7 @@ impl UmaBestApp {
                                                         ))
                                                         .strong()
                                                         .size(14.5)
-                                                        .color(Color32::WHITE),
+                                                        .color(p.text_primary),
                                                     )
                                                     .wrap(),
                                                 );
@@ -2039,27 +2088,27 @@ impl UmaBestApp {
                                                     color_pill(
                                                         ui,
                                                         &t_lbl,
-                                                        Color32::from_rgb(30, 41, 52),
-                                                        Color32::WHITE,
+                                                        p.pill_neutral_bg,
+                                                        p.pill_neutral_fg,
                                                     );
                                                     color_pill(
                                                         ui,
                                                         &sk.skill_type_label,
-                                                        Color32::from_rgb(20, 46, 68),
-                                                        Color32::from_rgb(125, 211, 252),
+                                                        p.pill_blue_bg,
+                                                        p.pill_blue_fg,
                                                     );
                                                     color_pill(
                                                         ui,
                                                         &sk.source,
-                                                        Color32::from_rgb(30, 41, 52),
-                                                        Color32::WHITE,
+                                                        p.pill_neutral_bg,
+                                                        p.pill_neutral_fg,
                                                     );
                                                     if sk.is_locked {
                                                         color_pill(
                                                             ui,
                                                             &i18n::t("modal.skills.need_potential"),
-                                                            Color32::from_rgb(70, 48, 18),
-                                                            Color32::from_rgb(252, 211, 77),
+                                                            p.accent_red_pill_bg,
+                                                            p.accent_red_text,
                                                         );
                                                     }
                                                 });
@@ -2069,8 +2118,8 @@ impl UmaBestApp {
 
                                     ui.add_space(6.0);
                                     egui::Frame::new()
-                                        .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 18))
-                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(16, 185, 129, 110)))
+                                        .fill(p.accent_green_soft_bg)
+                                        .stroke(Stroke::new(1.0_f32, p.accent_green_soft_border))
                                         .corner_radius(CornerRadius::same(7))
                                         .inner_margin(Margin::same(8))
                                         .show(ui, |ui| {
@@ -2079,7 +2128,7 @@ impl UmaBestApp {
                                                 RichText::new(i18n::t("modal.skills.mechanics_header"))
                                                     .strong()
                                                     .size(10.5)
-                                                    .color(Color32::from_rgb(110, 231, 183)),
+                                                    .color(p.accent_green_text),
                                             );
                                             ui.add_space(3.0);
                                             if !sk.effects_text.is_empty() {
@@ -2110,8 +2159,8 @@ impl UmaBestApp {
 
                                     ui.add_space(5.0);
                                     egui::Frame::new()
-                                        .fill(Color32::from_rgb(9, 15, 21))
-                                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 58, 72)))
+                                        .fill(p.log_bg)
+                                        .stroke(Stroke::new(1.0_f32, p.border))
                                         .corner_radius(CornerRadius::same(7))
                                         .inner_margin(Margin::same(8))
                                         .show(ui, |ui| {
@@ -2120,7 +2169,7 @@ impl UmaBestApp {
                                                 RichText::new(i18n::t("modal.skills.ingame_header"))
                                                     .strong()
                                                     .size(10.5)
-                                                    .color(Color32::from_rgb(140, 159, 179)),
+                                                    .color(p.text_muted),
                                             );
                                             ui.add_space(3.0);
                                             ui.add(
@@ -2224,11 +2273,12 @@ impl UmaBestApp {
     }
 
     fn render_current_tab(&self, ui: &mut egui::Ui) {
+        let p = theme::palette();
         ui.label(RichText::new(i18n::t("current.title")).strong().size(16.0));
         ui.label(
             RichText::new(i18n::t("current.subtitle"))
                 .size(12.0)
-                .color(Color32::from_rgb(140, 159, 179)),
+                .color(p.text_muted),
         );
         ui.add_space(10.0);
 
@@ -2240,7 +2290,7 @@ impl UmaBestApp {
                         ui.label(
                             RichText::new(i18n::tf("current.cat_sum", &[&fmt_num(cat.total_category_score)]))
                                 .strong()
-                                .color(Color32::from_rgb(245, 158, 11)),
+                                .color(p.accent_red_text),
                         );
                     });
                 });
@@ -2249,17 +2299,17 @@ impl UmaBestApp {
                     for (idx, run) in cat.runners.iter().enumerate() {
                         let ui = &mut cols[idx];
                         egui::Frame::new()
-                            .fill(Color32::from_rgb(14, 22, 29))
-                            .stroke(Stroke::new(1.0_f32, if run.is_ace { Color32::from_rgb(245, 158, 11) } else { Color32::from_rgb(31, 46, 61) }))
+                            .fill(p.subcard_bg)
+                            .stroke(Stroke::new(1.0_f32, if run.is_ace { p.accent_red } else { p.border }))
                             .corner_radius(CornerRadius::same(8))
                             .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new(&run.name).strong());
                                     if run.is_ace {
-                                        color_pill(ui, "ACE", Color32::from_rgb(70, 48, 18), Color32::from_rgb(251, 191, 36));
+                                        color_pill(ui, "ACE", p.accent_red_pill_bg, p.accent_red_text);
                                     }
-                                    color_pill(ui, &run.style_name, Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
+                                    color_pill(ui, &run.style_name, p.pill_blue_bg, p.pill_blue_fg);
                                 });
                                 ui.add(
                                     egui::Label::new(
@@ -2284,7 +2334,7 @@ impl UmaBestApp {
                                             run.speed, run.stamina, run.power, run.guts, run.wiz
                                         ))
                                         .size(11.5)
-                                        .color(Color32::from_rgb(203, 213, 225)),
+                                        .color(p.text_secondary),
                                     )
                                     .wrap(),
                                 );
@@ -2300,7 +2350,7 @@ impl UmaBestApp {
                                             &[&run.surface_apt, &run.distance_apt, &run.style_apt, &warn_suf],
                                         ))
                                         .size(11.5)
-                                        .color(if run.warnings.is_empty() { Color32::from_rgb(140, 159, 179) } else { Color32::from_rgb(252, 211, 77) }),
+                                        .color(if run.warnings.is_empty() { p.text_muted } else { p.accent_red_text }),
                                     )
                                     .wrap(),
                                 );
@@ -2329,7 +2379,7 @@ impl UmaBestApp {
                             "upgrade.col.gain",
                             "upgrade.col.action",
                         ] {
-                            ui.label(RichText::new(i18n::t(h_key)).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                            ui.label(RichText::new(i18n::t(h_key)).strong().size(12.0).color(p.text_muted));
                         }
                         ui.end_row();
                         for u in &self.core.plan.upgrade_priorities {
@@ -2337,7 +2387,7 @@ impl UmaBestApp {
                             ui.label(&u.category_name);
                             ui.label(&u.current_name);
                             ui.label(RichText::new(&u.planned_name).strong());
-                            let col = if u.gain >= 0.0 { Color32::from_rgb(110, 231, 183) } else { Color32::from_rgb(252, 165, 165) };
+                            let col = if u.gain >= 0.0 { p.accent_green_text } else { p.error_text };
                             ui.label(RichText::new(format!("{}{}", if u.gain >= 0.0 { "+" } else { "" }, u.gain.round() as i32)).strong().color(col));
                             ui.add(egui::Label::new(RichText::new(&u.action_summary).size(12.0)).wrap());
                             ui.end_row();
@@ -2348,13 +2398,14 @@ impl UmaBestApp {
     }
 
     fn render_friends_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let p = theme::palette();
         let s = self.core.plan.friend_audit_summary.clone();
         ui.columns(5, |cols| {
-            stat_card(&mut cols[0], &i18n::t("friends.kpi.following"), &s.total_following.to_string(), Color32::WHITE, None);
-            stat_card(&mut cols[1], &i18n::t("friends.kpi.essential"), &s.keep_essential.to_string(), Color32::from_rgb(16, 185, 129), None);
-            stat_card(&mut cols[2], &i18n::t("friends.kpi.useful"), &s.keep_useful.to_string(), Color32::WHITE, None);
-            stat_card(&mut cols[3], &i18n::t("friends.kpi.duplicate"), &s.duplicate_count.to_string(), Color32::from_rgb(245, 158, 11), None);
-            stat_card(&mut cols[4], &i18n::t("friends.kpi.outdated"), &s.outdated_count.to_string(), Color32::from_rgb(252, 165, 165), None);
+            stat_card(&mut cols[0], &i18n::t("friends.kpi.following"), &s.total_following.to_string(), p.text_primary, None);
+            stat_card(&mut cols[1], &i18n::t("friends.kpi.essential"), &s.keep_essential.to_string(), p.accent_green_text, None);
+            stat_card(&mut cols[2], &i18n::t("friends.kpi.useful"), &s.keep_useful.to_string(), p.text_primary, None);
+            stat_card(&mut cols[3], &i18n::t("friends.kpi.duplicate"), &s.duplicate_count.to_string(), p.accent_red_text, None);
+            stat_card(&mut cols[4], &i18n::t("friends.kpi.outdated"), &s.outdated_count.to_string(), p.error_text, None);
         });
 
         ui.add_space(10.0);
@@ -2405,7 +2456,7 @@ impl UmaBestApp {
                             "friends.col.utility",
                             "friends.col.verdict",
                         ] {
-                            ui.label(RichText::new(i18n::t(h_key)).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                            ui.label(RichText::new(i18n::t(h_key)).strong().size(12.0).color(p.text_muted));
                         }
                         ui.end_row();
                         for f in &self.core.plan.friend_audit {
@@ -2435,8 +2486,8 @@ impl UmaBestApp {
                                     color_pill(
                                         ui,
                                         &f.friend_state_label,
-                                        if f.friend_state == 3 { Color32::from_rgb(18, 58, 46) } else { Color32::from_rgb(30, 41, 52) },
-                                        if f.friend_state == 3 { Color32::from_rgb(110, 231, 183) } else { Color32::WHITE },
+                                        if f.friend_state == 3 { p.accent_green_pill_bg } else { p.pill_neutral_bg },
+                                        if f.friend_state == 3 { p.accent_green_text } else { p.pill_neutral_fg },
                                     );
                                 });
                                 if btn_copy_chip(ui, &format!("ID: {}", f.viewer_id)).clicked() {
@@ -2448,56 +2499,56 @@ impl UmaBestApp {
                                         &[&f.last_login_time, &f.days_since_login.to_string()],
                                     ))
                                     .size(11.0)
-                                    .color(Color32::from_rgb(140, 159, 179)),
+                                    .color(p.text_muted),
                                 );
                             });
 
                             ui.vertical(|ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new(&f.support_card_name).strong().size(12.0));
-                                    color_pill(ui, &format!("{} LB{}", f.support_rarity, f.support_lb), Color32::from_rgb(30, 41, 52), Color32::WHITE);
+                                    color_pill(ui, &format!("{} LB{}", f.support_rarity, f.support_lb), p.pill_neutral_bg, p.pill_neutral_fg);
                                 });
-                                ui.add(egui::Label::new(RichText::new(&f.support_note).size(11.5).color(Color32::from_rgb(140, 159, 179))).wrap());
+                                ui.add(egui::Label::new(RichText::new(&f.support_note).size(11.5).color(p.text_muted)).wrap());
                             });
 
                             ui.vertical(|ui| {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(RichText::new(&f.parent_name).strong().size(12.0));
                                     if f.is_enriched {
-                                        color_pill(ui, &i18n::t("friends.full_lineage"), Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183));
+                                        color_pill(ui, &i18n::t("friends.full_lineage"), p.accent_green_pill_bg, p.accent_green_text);
                                     }
                                 });
                                 ui.horizontal_wrapped(|ui| {
                                     for t in &f.parent_blue_tags {
-                                        color_pill(ui, t, Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
+                                        color_pill(ui, t, p.pill_blue_bg, p.pill_blue_fg);
                                     }
                                     for t in &f.parent_pink_tags {
-                                        color_pill(ui, t, Color32::from_rgb(66, 26, 48), Color32::from_rgb(249, 168, 212));
+                                        color_pill(ui, t, p.pill_pink_bg, p.pill_pink_fg);
                                     }
-                                    color_pill(ui, &format!("White: {}", f.parent_white_count), Color32::from_rgb(30, 41, 52), Color32::from_rgb(203, 213, 225));
+                                    color_pill(ui, &format!("White: {}", f.parent_white_count), p.pill_neutral_bg, p.pill_neutral_fg);
                                 });
-                                ui.add(egui::Label::new(RichText::new(&f.parent_note).size(11.5).color(Color32::from_rgb(140, 159, 179))).wrap());
+                                ui.add(egui::Label::new(RichText::new(&f.parent_note).size(11.5).color(p.text_muted)).wrap());
                             });
 
                             ui.vertical(|ui| {
                                 if f.used_in_slots.is_empty() {
-                                    ui.label(RichText::new(i18n::t("friends.not_used")).size(11.5).color(Color32::from_rgb(140, 159, 179)));
+                                    ui.label(RichText::new(i18n::t("friends.not_used")).size(11.5).color(p.text_muted));
                                 } else {
                                     for sl in &f.used_in_slots {
-                                        ui.label(RichText::new(format!("• {}", sl)).size(11.5).color(Color32::from_rgb(110, 231, 183)));
+                                        ui.label(RichText::new(format!("• {}", sl)).size(11.5).color(p.accent_green_text));
                                     }
                                 }
                             });
 
                             ui.vertical(|ui| {
                                 let (vbg, vfg) = match f.verdict.as_str() {
-                                    "outdated" => (Color32::from_rgb(76, 26, 26), Color32::from_rgb(252, 165, 165)),
-                                    "duplicate" => (Color32::from_rgb(70, 48, 18), Color32::from_rgb(252, 211, 77)),
-                                    "keep_essential" => (Color32::from_rgb(18, 58, 46), Color32::from_rgb(110, 231, 183)),
-                                    _ => (Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252)),
+                                    "outdated" => (p.danger_bg, p.error_text),
+                                    "duplicate" => (p.accent_red_pill_bg, p.accent_red_text),
+                                    "keep_essential" => (p.accent_green_pill_bg, p.accent_green_text),
+                                    _ => (p.pill_blue_bg, p.pill_blue_fg),
                                 };
                                 color_pill(ui, &f.verdict_label_ru, vbg, vfg);
-                                ui.add(egui::Label::new(RichText::new(&f.verdict_reason).size(11.5).color(Color32::from_rgb(140, 159, 179))).wrap());
+                                ui.add(egui::Label::new(RichText::new(&f.verdict_reason).size(11.5).color(p.text_muted)).wrap());
                             });
                             ui.end_row();
                         }
@@ -2511,6 +2562,7 @@ impl UmaBestApp {
     }
 
     fn render_account_tab(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette();
         ui.horizontal_wrapped(|ui| {
             if tab_pill_btn(
                 ui,
@@ -2559,7 +2611,7 @@ impl UmaBestApp {
                             "Turf".into(), "Dirt".into(), "Short".into(), "Mile".into(), "Med".into(), "Long".into(),
                             "Front".into(), "Pace".into(), "Late".into(), "End".into(),
                         ] {
-                            ui.label(RichText::new(h).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                            ui.label(RichText::new(h).strong().size(12.0).color(p.text_muted));
                         }
                         ui.end_row();
                         for c in &self.core.account.owned_cards {
@@ -2575,7 +2627,7 @@ impl UmaBestApp {
                                     m.proper_front, m.proper_pace, m.proper_late, m.proper_end,
                                 ] {
                                     let l = aptitude_letter(rank);
-                                    ui.label(RichText::new(l).strong().color(apt_color(l)));
+                                    ui.label(RichText::new(l).strong().color(p.apt_color(l)));
                                 }
                             } else {
                                 for _ in 0..10 {
@@ -2602,7 +2654,7 @@ impl UmaBestApp {
                             "account.sups.col.spec",
                             "account.sups.col.race",
                         ] {
-                            ui.label(RichText::new(i18n::t(h_key)).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                            ui.label(RichText::new(i18n::t(h_key)).strong().size(12.0).color(p.text_muted));
                         }
                         ui.end_row();
                         for s in &self.core.account.owned_supports {
@@ -2638,7 +2690,7 @@ impl UmaBestApp {
                             "account.vets.col.pink",
                             "account.vets.col.white",
                         ] {
-                            ui.label(RichText::new(i18n::t(h_key)).strong().size(12.0).color(Color32::from_rgb(140, 159, 179)));
+                            ui.label(RichText::new(i18n::t(h_key)).strong().size(12.0).color(p.text_muted));
                         }
                         ui.end_row();
                         for v in &self.core.account.veterans {
@@ -2654,12 +2706,12 @@ impl UmaBestApp {
                             ui.label(format!("{}/{}/{}/{}/{}", v.speed, v.stamina, v.power, v.guts, v.wiz));
                             ui.horizontal_wrapped(|ui| {
                                 for (k, val) in &v.lineage_blue_stars {
-                                    color_pill(ui, &format!("{} {}★", k, val), Color32::from_rgb(20, 46, 68), Color32::from_rgb(125, 211, 252));
+                                    color_pill(ui, &format!("{} {}★", k, val), p.pill_blue_bg, p.pill_blue_fg);
                                 }
                             });
                             ui.horizontal_wrapped(|ui| {
                                 for (k, val) in &v.lineage_pink_stars {
-                                    color_pill(ui, &format!("{} {}★", k, val), Color32::from_rgb(66, 26, 48), Color32::from_rgb(249, 168, 212));
+                                    color_pill(ui, &format!("{} {}★", k, val), p.pill_pink_bg, p.pill_pink_fg);
                                 }
                             });
                             ui.label(format!("{}★", v.white_stars_total));
@@ -2672,6 +2724,7 @@ impl UmaBestApp {
     }
 
     fn render_dump_tab(&mut self, ui: &mut egui::Ui, ds: &DumpStatusDto) {
+        let p = theme::palette();
         ui.columns(2, |cols| {
             card_box(&mut cols[0], |ui| {
                 ui.label(RichText::new(i18n::t("dump.title")).strong().size(16.0));
@@ -2679,7 +2732,7 @@ impl UmaBestApp {
                     egui::Label::new(
                         RichText::new(i18n::t("dump.desc"))
                             .size(12.0)
-                            .color(Color32::from_rgb(140, 159, 179)),
+                            .color(p.text_muted),
                     )
                     .wrap(),
                 );
@@ -2717,13 +2770,13 @@ impl UmaBestApp {
                 ui.add_space(10.0);
                 let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
                 egui::Frame::new()
-                    .fill(if hovering { Color32::from_rgb(16, 44, 36) } else { Color32::from_rgb(12, 19, 26) })
+                    .fill(if hovering { p.drop_hover_bg } else { p.drop_idle_bg })
                     .stroke(Stroke::new(
                         if hovering { 2.0_f32 } else { 1.0_f32 },
                         if hovering || !ds.exe_found {
-                            Color32::from_rgb(16, 185, 129)
+                            p.accent_green
                         } else {
-                            Color32::from_rgb(38, 56, 74)
+                            p.drop_idle_border
                         },
                     ))
                     .corner_radius(CornerRadius::same(8))
@@ -2749,9 +2802,9 @@ impl UmaBestApp {
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(msg).size(12.0).color(if hovering {
-                                            Color32::from_rgb(110, 231, 183)
+                                            p.accent_green_text
                                         } else {
-                                            Color32::from_rgb(140, 159, 179)
+                                            p.text_muted
                                         }),
                                     )
                                     .wrap(),
@@ -2759,8 +2812,8 @@ impl UmaBestApp {
                             },
                         );
                         if pick_req {
-                            if let Some(p) = pick_exe_file_dialog() {
-                                match self.install_umadump_exe(&p) {
+                            if let Some(pf) = pick_exe_file_dialog() {
+                                match self.install_umadump_exe(&pf) {
                                     Ok(m) => self.show_toast(m),
                                     Err(e) => self.show_toast(e),
                                 }
@@ -2796,8 +2849,8 @@ impl UmaBestApp {
                 );
                 ui.separator();
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(7, 11, 15))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(31, 46, 61)))
+                    .fill(p.log_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(CornerRadius::same(8))
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
@@ -2813,7 +2866,7 @@ impl UmaBestApp {
                                         RichText::new(if log_str.is_empty() { &empty_log } else { &log_str })
                                             .monospace()
                                             .size(11.5)
-                                            .color(Color32::from_rgb(167, 243, 208)),
+                                            .color(p.log_text),
                                     )
                                     .wrap(),
                                 );
@@ -2824,10 +2877,12 @@ impl UmaBestApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
+        let p = theme::palette();
         let mut restore_chara: Option<i32> = None;
         let mut test_key = false;
         let mut save_cfg = false;
         let mut lang_change: Option<String> = None;
+        let mut theme_change: Option<ThemeMode> = None;
         let ctx_clone = ui.ctx().clone();
 
         ui.columns(2, |cols| {
@@ -2837,7 +2892,7 @@ impl UmaBestApp {
                     egui::Label::new(
                         RichText::new(i18n::t("settings.umamoe_desc"))
                             .size(12.0)
-                            .color(Color32::from_rgb(140, 159, 179)),
+                            .color(p.text_muted),
                     )
                     .wrap(),
                 );
@@ -2851,9 +2906,9 @@ impl UmaBestApp {
                 });
                 if !self.key_test_msg.is_empty() {
                     let col = match self.key_test_ok {
-                        Some(true) => Color32::from_rgb(110, 231, 183),
-                        Some(false) => Color32::from_rgb(252, 165, 165),
-                        None => Color32::WHITE,
+                        Some(true) => p.accent_green_text,
+                        Some(false) => p.error_text,
+                        None => p.text_primary,
                     };
                     ui.add(egui::Label::new(RichText::new(&self.key_test_msg).color(col).size(12.0)).wrap());
                 }
@@ -2881,10 +2936,22 @@ impl UmaBestApp {
                     egui::Label::new(
                         RichText::new(i18n::t("settings.lang_hint"))
                             .size(11.5)
-                            .color(Color32::from_rgb(140, 159, 179)),
+                            .color(p.text_muted),
                     )
                     .wrap(),
                 );
+                ui.add_space(10.0);
+                ui.label(RichText::new(i18n::t("settings.theme_title")).strong().size(15.5));
+                ui.add_space(4.0);
+                let cur_theme = theme::current_mode();
+                ui.horizontal_wrapped(|ui| {
+                    if tab_pill_btn(ui, &i18n::t("theme.dark"), cur_theme == ThemeMode::Dark).clicked() {
+                        theme_change = Some(ThemeMode::Dark);
+                    }
+                    if tab_pill_btn(ui, &i18n::t("theme.light"), cur_theme == ThemeMode::Light).clicked() {
+                        theme_change = Some(ThemeMode::Light);
+                    }
+                });
                 ui.add_space(12.0);
                 ui.label(RichText::new(i18n::t("settings.opt_title")).strong().size(15.5));
                 ui.add_space(6.0);
@@ -2930,14 +2997,14 @@ impl UmaBestApp {
                         self.show_setup_wizard = true;
                     }
                     if !self.cfg_save_msg.is_empty() {
-                        ui.label(RichText::new(&self.cfg_save_msg).color(Color32::from_rgb(110, 231, 183)));
+                        ui.label(RichText::new(&self.cfg_save_msg).color(p.accent_green_text));
                     }
                 });
 
                 ui.add_space(16.0);
                 ui.label(RichText::new(i18n::t("settings.excluded_title")).strong().size(15.0));
                 if self.core.config.excluded_chara_ids.is_empty() {
-                    ui.label(RichText::new(i18n::t("settings.excluded_none")).color(Color32::from_rgb(140, 159, 179)));
+                    ui.label(RichText::new(i18n::t("settings.excluded_none")).color(p.text_muted));
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         for &cid in &self.core.config.excluded_chara_ids {
@@ -2953,6 +3020,11 @@ impl UmaBestApp {
 
         if let Some(code) = lang_change {
             self.switch_language(&ctx_clone, &code);
+        }
+        if let Some(mode) = theme_change {
+            if mode != theme::current_mode() {
+                self.switch_theme(&ctx_clone, mode);
+            }
         }
         if test_key {
             let k = self.cfg_apikey.clone();
@@ -2993,6 +3065,7 @@ impl UmaBestApp {
     }
 
     fn render_setup_wizard(&mut self, ctx: &egui::Context) {
+        let p = theme::palette();
         let mut close_save = false;
         let mut close_skip = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut do_test_key = false;
@@ -3025,7 +3098,7 @@ impl UmaBestApp {
                 ui.set_min_size(screen.size());
                 let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
                 ui.painter()
-                    .rect_filled(rect, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(4, 8, 13, 185));
+                    .rect_filled(rect, CornerRadius::ZERO, p.backdrop);
                 if resp.clicked() {
                     close_skip = true;
                 }
@@ -3045,8 +3118,8 @@ impl UmaBestApp {
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .frame(
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(13, 20, 27))
-                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 66, 88)))
+                    .fill(p.modal_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border_strong))
                     .corner_radius(CornerRadius::same(14))
                     .inner_margin(Margin::same(18)),
             )
@@ -3056,6 +3129,7 @@ impl UmaBestApp {
                 ui.set_max_width(inner_w);
 
                 let mut wiz_lang: Option<String> = None;
+                let mut wiz_theme: Option<ThemeMode> = None;
                 row_split_right(
                     ui,
                     28.0,
@@ -3063,21 +3137,27 @@ impl UmaBestApp {
                         if btn_secondary(ui, "✕").clicked() {
                             close_skip = true;
                         }
-                        if let Some(code) = render_lang_selector(ui, "wizard_lang_combo") {
+                        if let Some(code) = render_lang_selector(ui, "wizard_lang_btn") {
                             wiz_lang = Some(code);
+                        }
+                        if let Some(mode) = render_theme_toggle_btn(ui) {
+                            wiz_theme = Some(mode);
                         }
                     },
                     |ui| {
-                        ui.label(RichText::new(i18n::t("wizard.title")).strong().size(18.0).color(Color32::WHITE));
+                        ui.label(RichText::new(i18n::t("wizard.title")).strong().size(18.0).color(p.text_primary));
                     },
                 );
                 if let Some(code) = wiz_lang {
                     self.switch_language(ctx, &code);
                 }
+                if let Some(mode) = wiz_theme {
+                    self.switch_theme(ctx, mode);
+                }
                 ui.label(
                     RichText::new(i18n::t("wizard.subtitle"))
                         .size(12.0)
-                        .color(Color32::from_rgb(140, 159, 179)),
+                        .color(p.text_muted),
                 );
                 ui.separator();
 
@@ -3103,7 +3183,7 @@ impl UmaBestApp {
                                     );
                                 },
                                 |ui| {
-                                    ui.label(RichText::new(i18n::t("wizard.step1_title")).strong().size(15.0).color(Color32::WHITE));
+                                    ui.label(RichText::new(i18n::t("wizard.step1_title")).strong().size(15.0).color(p.text_primary));
                                 },
                             );
                             ui.add_space(4.0);
@@ -3111,7 +3191,7 @@ impl UmaBestApp {
                                 egui::Label::new(
                                     RichText::new(i18n::t("wizard.step1_desc"))
                                         .size(12.0)
-                                        .color(Color32::from_rgb(180, 194, 208)),
+                                        .color(p.text_secondary),
                                 )
                                 .wrap(),
                             );
@@ -3124,24 +3204,24 @@ impl UmaBestApp {
                                     RichText::new("https://github.com/werseter/umadump")
                                         .monospace()
                                         .size(11.0)
-                                        .color(Color32::from_rgb(110, 231, 183)),
+                                        .color(p.link_text),
                                 );
                             });
                             ui.add_space(8.0);
 
                             let drop_bg = if is_hovering_file {
-                                Color32::from_rgb(16, 48, 38)
+                                p.drop_hover_bg
                             } else if dumper_installed {
-                                Color32::from_rgb(14, 31, 27)
+                                p.drop_ok_bg
                             } else {
-                                Color32::from_rgb(10, 16, 22)
+                                p.drop_idle_bg
                             };
                             let drop_brd = if is_hovering_file {
-                                Stroke::new(2.0_f32, Color32::from_rgb(52, 211, 153))
+                                Stroke::new(2.0_f32, p.accent_green_hover)
                             } else if dumper_installed {
-                                Stroke::new(1.5_f32, Color32::from_rgb(16, 185, 129))
+                                Stroke::new(1.5_f32, p.accent_green)
                             } else {
-                                Stroke::new(1.5_f32, Color32::from_rgb(56, 82, 108))
+                                Stroke::new(1.5_f32, p.drop_idle_border)
                             };
 
                             egui::Frame::new()
@@ -3157,20 +3237,20 @@ impl UmaBestApp {
                                                 RichText::new(i18n::t("wizard.step1_drop_release"))
                                                     .strong()
                                                     .size(13.5)
-                                                    .color(Color32::from_rgb(110, 231, 183)),
+                                                    .color(p.accent_green_text),
                                             );
                                         } else if dumper_installed {
                                             ui.label(
                                                 RichText::new(i18n::t("wizard.step1_ready"))
                                                     .strong()
                                                     .size(13.5)
-                                                    .color(Color32::from_rgb(110, 231, 183)),
+                                                    .color(p.accent_green_text),
                                             );
                                             ui.add(
                                                 egui::Label::new(
                                                     RichText::new(exe_path_preview)
                                                         .size(11.0)
-                                                        .color(Color32::from_rgb(140, 159, 179)),
+                                                        .color(p.text_muted),
                                                 )
                                                 .wrap(),
                                             );
@@ -3179,12 +3259,12 @@ impl UmaBestApp {
                                                 RichText::new(i18n::t("wizard.step1_drop_here"))
                                                     .strong()
                                                     .size(14.0)
-                                                    .color(Color32::WHITE),
+                                                    .color(p.text_primary),
                                             );
                                             ui.label(
                                                 RichText::new(i18n::t("wizard.step1_browse_hint"))
                                                     .size(11.5)
-                                                    .color(Color32::from_rgb(140, 159, 179)),
+                                                    .color(p.text_muted),
                                             );
                                         }
                                         ui.add_space(6.0);
@@ -3197,9 +3277,9 @@ impl UmaBestApp {
                             if !self.setup_status_msg.is_empty() {
                                 ui.add_space(4.0);
                                 let col = match self.setup_status_ok {
-                                    Some(true) => Color32::from_rgb(110, 231, 183),
-                                    Some(false) => Color32::from_rgb(252, 165, 165),
-                                    None => Color32::WHITE,
+                                    Some(true) => p.accent_green_text,
+                                    Some(false) => p.error_text,
+                                    None => p.text_primary,
                                 };
                                 ui.add(egui::Label::new(RichText::new(&self.setup_status_msg).size(12.0).color(col)).wrap());
                             }
@@ -3225,7 +3305,7 @@ impl UmaBestApp {
                                     );
                                 },
                                 |ui| {
-                                    ui.label(RichText::new(i18n::t("wizard.step2_title")).strong().size(15.0).color(Color32::WHITE));
+                                    ui.label(RichText::new(i18n::t("wizard.step2_title")).strong().size(15.0).color(p.text_primary));
                                 },
                             );
                             ui.add_space(4.0);
@@ -3233,7 +3313,7 @@ impl UmaBestApp {
                                 egui::Label::new(
                                     RichText::new(i18n::t("wizard.step2_desc"))
                                         .size(12.0)
-                                        .color(Color32::from_rgb(180, 194, 208)),
+                                        .color(p.text_secondary),
                                 )
                                 .wrap(),
                             );
@@ -3246,11 +3326,11 @@ impl UmaBestApp {
                                     RichText::new("https://uma.moe/")
                                         .monospace()
                                         .size(11.0)
-                                        .color(Color32::from_rgb(125, 211, 252)),
+                                        .color(p.link_text_alt),
                                 );
                             });
                             ui.add_space(8.0);
-                            ui.label(RichText::new("uma.moe X-API-Key:").size(12.0).color(Color32::from_rgb(180, 194, 208)));
+                            ui.label(RichText::new("uma.moe X-API-Key:").size(12.0).color(p.text_secondary));
                             ui.horizontal(|ui| {
                                 let input_w = (ui.available_width() - 175.0).max(160.0);
                                 ui.add(
@@ -3274,9 +3354,9 @@ impl UmaBestApp {
                             if !self.key_test_msg.is_empty() {
                                 ui.add_space(4.0);
                                 let col = match self.key_test_ok {
-                                    Some(true) => Color32::from_rgb(110, 231, 183),
-                                    Some(false) => Color32::from_rgb(252, 165, 165),
-                                    None => Color32::WHITE,
+                                    Some(true) => p.accent_green_text,
+                                    Some(false) => p.error_text,
+                                    None => p.text_primary,
                                 };
                                 ui.add(egui::Label::new(RichText::new(&self.key_test_msg).size(12.0).color(col)).wrap());
                             }
@@ -3418,21 +3498,74 @@ fn pick_exe_file_dialog() -> Option<PathBuf> {
 }
 
 fn render_lang_selector(ui: &mut egui::Ui, id_salt: &str) -> Option<String> {
+    let p = theme::palette();
     let cur = i18n::current_meta();
     let avail = i18n::available_locales();
     let mut picked: Option<String> = None;
-    egui::ComboBox::from_id_salt(id_salt)
-        .width(64.0)
-        .selected_text(RichText::new(&cur.short).strong().size(12.0))
-        .show_ui(ui, |ui| {
-            for loc in avail {
-                let lbl = format!("{} — {}", loc.short, loc.name);
-                if ui.selectable_label(loc.code.eq_ignore_ascii_case(&cur.code), lbl).clicked() {
-                    picked = Some(loc.code);
-                }
+
+    let btn = egui::Button::new(RichText::new(&cur.short).strong().size(11.5).color(p.btn_sec_fg))
+        .fill(p.btn_sec_bg)
+        .stroke(Stroke::new(1.0_f32, p.btn_sec_border))
+        .corner_radius(CornerRadius::same(7))
+        .min_size(Vec2::new(34.0, 26.0));
+    let resp = ui
+        .add(btn)
+        .on_hover_text(i18n::tf("lang.switch_tooltip", &[&cur.name]))
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    if avail.len() <= 2 {
+        if resp.clicked() {
+            if let Some(other) = avail.iter().find(|l| !l.code.eq_ignore_ascii_case(&cur.code)) {
+                picked = Some(other.code.clone());
             }
-        });
+        }
+    } else {
+        let popup_id = ui.make_persistent_id(id_salt);
+        if resp.clicked() {
+            ui.memory_mut(|m| m.toggle_popup(popup_id));
+        }
+        egui::popup::popup_below_widget(
+            ui,
+            popup_id,
+            &resp,
+            egui::PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui.set_min_width(140.0);
+                for loc in &avail {
+                    let lbl = format!("{} — {}", loc.short, loc.name);
+                    if ui.selectable_label(loc.code.eq_ignore_ascii_case(&cur.code), lbl).clicked() {
+                        picked = Some(loc.code.clone());
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                }
+            },
+        );
+    }
     picked
+}
+
+fn render_theme_toggle_btn(ui: &mut egui::Ui) -> Option<ThemeMode> {
+    let p = theme::palette();
+    let cur = theme::current_mode();
+    let (glyph, tip_key) = match cur {
+        ThemeMode::Dark => ("☀", "theme.switch_to_light"),
+        ThemeMode::Light => ("☾", "theme.switch_to_dark"),
+    };
+    let btn = egui::Button::new(RichText::new(glyph).strong().size(12.5).color(p.btn_sec_fg))
+        .fill(p.btn_sec_bg)
+        .stroke(Stroke::new(1.0_f32, p.btn_sec_border))
+        .corner_radius(CornerRadius::same(7))
+        .min_size(Vec2::new(32.0, 26.0));
+    if ui
+        .add(btn)
+        .on_hover_text(i18n::t(tip_key))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+    {
+        Some(cur.toggle())
+    } else {
+        None
+    }
 }
 
 fn render_lang_selector_full(ui: &mut egui::Ui, id_salt: &str, width: f32) -> Option<String> {
@@ -3511,18 +3644,11 @@ fn render_scenario_badge(ui: &mut egui::Ui, sid: i32, fallback: &str) {
 }
 
 fn status_pill(ui: &mut egui::Ui, text: &str, ok: bool) {
+    let p = theme::palette();
     let (bg, fg, brd) = if ok {
-        (
-            Color32::from_rgba_unmultiplied(16, 185, 129, 32),
-            Color32::from_rgb(110, 231, 183),
-            Color32::from_rgba_unmultiplied(16, 185, 129, 110),
-        )
+        (p.accent_green_soft_bg, p.accent_green_text, p.accent_green_soft_border)
     } else {
-        (
-            Color32::from_rgba_unmultiplied(245, 158, 11, 32),
-            Color32::from_rgb(252, 211, 77),
-            Color32::from_rgba_unmultiplied(245, 158, 11, 110),
-        )
+        (p.accent_red_soft_bg, p.accent_red_text, p.accent_red_soft_border)
     };
     paint_text_pill(
         ui,
@@ -3548,10 +3674,11 @@ fn color_pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
 }
 
 fn card_box(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    let p = theme::palette();
     let min_w = (ui.available_width() - 28.0).max(0.0);
     egui::Frame::new()
-        .fill(Color32::from_rgb(18, 27, 35))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(31, 46, 61)))
+        .fill(p.card_bg)
+        .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(CornerRadius::same(12))
         .inner_margin(Margin::same(14))
         .show(ui, |ui| {
@@ -3561,30 +3688,32 @@ fn card_box(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn stat_card(ui: &mut egui::Ui, label: &str, value: &str, color: Color32, sub: Option<&str>) {
+    let p = theme::palette();
     let min_w = (ui.available_width() - 28.0).max(0.0);
     egui::Frame::new()
-        .fill(Color32::from_rgb(18, 27, 35))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(31, 46, 61)))
+        .fill(p.card_bg)
+        .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_min_width(min_w);
-            ui.label(RichText::new(label).size(11.5).color(Color32::from_rgb(140, 159, 179)));
+            ui.label(RichText::new(label).size(11.5).color(p.text_muted));
             ui.label(RichText::new(value).strong().size(20.0).color(color));
             if let Some(s) = sub {
-                ui.label(RichText::new(s).size(11.0).color(Color32::from_rgb(140, 159, 179)));
+                ui.label(RichText::new(s).size(11.0).color(p.text_muted));
             }
         });
 }
 
 fn apt_chip(ui: &mut egui::Ui, label: &str, letter: &str, active: bool) {
-    let lbl_galley = egui::WidgetText::from(RichText::new(label).size(11.5).color(Color32::from_rgb(140, 159, 179))).into_galley(
+    let p = theme::palette();
+    let lbl_galley = egui::WidgetText::from(RichText::new(label).size(11.5).color(p.text_muted)).into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
         f32::INFINITY,
         egui::TextStyle::Body,
     );
-    let let_galley = egui::WidgetText::from(RichText::new(letter).strong().size(12.5).color(apt_color(letter))).into_galley(
+    let let_galley = egui::WidgetText::from(RichText::new(letter).strong().size(12.5).color(p.apt_color(letter))).into_galley(
         ui,
         Some(egui::TextWrapMode::Extend),
         f32::INFINITY,
@@ -3597,26 +3726,15 @@ fn apt_chip(ui: &mut egui::Ui, label: &str, letter: &str, active: bool) {
     let total = Vec2::new(lbl_galley.size().x + gap + let_galley.size().x + pad_x * 2.0, max_h + pad_y * 2.0);
     let (rect, _) = ui.allocate_exact_size(total, egui::Sense::hover());
     if ui.is_rect_visible(rect) {
-        let bg = if active { Color32::from_rgba_unmultiplied(16, 185, 129, 30) } else { Color32::from_rgb(13, 20, 27) };
-        let brd = if active { Color32::from_rgb(16, 185, 129) } else { Color32::from_rgb(31, 46, 61) };
+        let bg = if active { p.accent_green_soft_bg } else { p.subcard_bg };
+        let brd = if active { p.accent_green } else { p.border };
         ui.painter().rect(rect, CornerRadius::same(6), bg, Stroke::new(1.0_f32, brd), egui::StrokeKind::Inside);
         let y_lbl = rect.center().y - lbl_galley.size().y * 0.5;
         let y_let = rect.center().y - let_galley.size().y * 0.5;
         let lbl_x = rect.left() + pad_x;
         let let_x = lbl_x + lbl_galley.size().x + gap;
-        ui.painter().galley(egui::pos2(lbl_x, y_lbl), lbl_galley, Color32::WHITE);
-        ui.painter().galley(egui::pos2(let_x, y_let), let_galley, Color32::WHITE);
-    }
-}
-
-fn apt_color(letter: &str) -> Color32 {
-    match letter {
-        "S" => Color32::from_rgb(251, 191, 36),
-        "A" => Color32::from_rgb(251, 113, 133),
-        "B" => Color32::from_rgb(244, 114, 182),
-        "C" => Color32::from_rgb(52, 211, 153),
-        "D" => Color32::from_rgb(96, 165, 250),
-        _ => Color32::from_rgb(100, 116, 139),
+        ui.painter().galley(egui::pos2(lbl_x, y_lbl), lbl_galley, p.text_primary);
+        ui.painter().galley(egui::pos2(let_x, y_let), let_galley, p.text_primary);
     }
 }
 
@@ -3626,7 +3744,7 @@ fn support_type_color(t: &str) -> Color32 {
         "Stamina" => Color32::from_rgb(239, 68, 68),
         "Power" => Color32::from_rgb(245, 158, 11),
         "Guts" => Color32::from_rgb(236, 72, 153),
-        "Wit" => Color32::from_rgb(16, 185, 129),
+        "Wit" => Color32::from_rgb(33, 149, 68),
         "Pal" => Color32::from_rgb(139, 92, 246),
         "Group" => Color32::from_rgb(20, 184, 166),
         _ => Color32::from_rgb(71, 85, 105),
@@ -3634,40 +3752,42 @@ fn support_type_color(t: &str) -> Color32 {
 }
 
 fn render_stat_bar(ui: &mut egui::Ui, label: &str, proj: i32, target: i32, cap: i32) {
+    let p = theme::palette();
     egui::Frame::new()
-        .fill(Color32::from_rgb(13, 20, 27))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(31, 46, 61)))
+        .fill(p.subcard_bg)
+        .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(label).strong().size(11.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(RichText::new(proj.to_string()).strong().size(12.5).color(Color32::from_rgb(251, 191, 36)));
+                    ui.label(RichText::new(proj.to_string()).strong().size(12.5).color(p.accent_red_text));
                 });
             });
             ui.label(
                 RichText::new(i18n::tf("modal.stat.target_cap", &[&target.to_string(), &cap.to_string()]))
                     .size(10.0)
-                    .color(Color32::from_rgb(140, 159, 179)),
+                    .color(p.text_muted),
             );
             let frac = ((proj as f32) / (cap.max(1) as f32)).clamp(0.0, 1.0);
-            ui.add(egui::ProgressBar::new(frac).desired_height(5.0).fill(Color32::from_rgb(16, 185, 129)));
+            ui.add(egui::ProgressBar::new(frac).desired_height(5.0).fill(p.progress_fill));
         });
 }
 
 fn bd_cell(ui: &mut egui::Ui, label: &str, val: &str, accent: bool) {
+    let p = theme::palette();
     egui::Frame::new()
-        .fill(Color32::from_rgb(9, 15, 20))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 42, 54)))
+        .fill(p.inset_bg)
+        .stroke(Stroke::new(1.0_f32, p.border))
         .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::symmetric(8, 5))
         .show(ui, |ui| {
-            ui.label(RichText::new(label).size(10.5).color(Color32::from_rgb(140, 159, 179)));
+            ui.label(RichText::new(label).size(10.5).color(p.text_muted));
             ui.label(RichText::new(val).strong().size(12.5).color(if accent {
-                Color32::from_rgb(245, 158, 11)
+                p.accent_red_text
             } else {
-                Color32::WHITE
+                p.text_primary
             }));
         });
 }
@@ -3714,12 +3834,13 @@ fn find_skill_in_runner<'a>(run: &'a RunnerPlan, sid: i32) -> Option<&'a Recomme
 }
 
 fn placeholder_box(ui: &mut egui::Ui, size: Vec2) {
+    let p = theme::palette();
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     ui.painter().rect(
         rect,
         CornerRadius::same(6),
-        Color32::from_rgb(18, 28, 38),
-        Stroke::new(1.0_f32, Color32::from_rgb(33, 49, 64)),
+        p.placeholder_bg,
+        Stroke::new(1.0_f32, p.placeholder_border),
         egui::StrokeKind::Middle,
     );
 }
@@ -3729,67 +3850,96 @@ fn btn_primary(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 fn btn_primary_enabled(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(6, 33, 25)))
-        .fill(Color32::from_rgb(16, 185, 129))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 211, 153)))
+    let p = theme::palette();
+    let btn = egui::Button::new(RichText::new(text).strong().color(p.accent_green_btn_fg))
+        .fill(p.accent_green)
+        .stroke(Stroke::new(1.0_f32, p.accent_green_hover))
         .corner_radius(CornerRadius::same(7));
     ui.add_enabled(enabled, btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+fn btn_primary_lg(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let p = theme::palette();
+    let btn = egui::Button::new(RichText::new(text).strong().size(13.5).color(p.accent_green_btn_fg))
+        .fill(p.accent_green)
+        .stroke(Stroke::new(1.0_f32, p.accent_green_hover))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(Vec2::new(0.0, 34.0));
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn btn_amber_enabled(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(28, 20, 4)))
-        .fill(Color32::from_rgb(245, 158, 11))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(251, 191, 36)))
+    let p = theme::palette();
+    let btn = egui::Button::new(RichText::new(text).strong().color(p.accent_red_btn_fg))
+        .fill(p.accent_red)
+        .stroke(Stroke::new(1.0_f32, p.accent_red_hover))
         .corner_radius(CornerRadius::same(7));
+    ui.add_enabled(enabled, btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn btn_accent2_lg(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
+    let p = theme::palette();
+    let btn = egui::Button::new(RichText::new(text).strong().size(13.5).color(p.accent_red_btn_fg))
+        .fill(p.accent_red)
+        .stroke(Stroke::new(1.0_f32, p.accent_red_hover))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(Vec2::new(0.0, 34.0));
     ui.add_enabled(enabled, btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn btn_secondary(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(text).color(Color32::from_rgb(226, 232, 240)))
-        .fill(Color32::from_rgb(24, 38, 52))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(45, 66, 86)))
+    let p = theme::palette();
+    let btn = egui::Button::new(RichText::new(text).color(p.btn_sec_fg))
+        .fill(p.btn_sec_bg)
+        .stroke(Stroke::new(1.0_f32, p.btn_sec_border))
         .corner_radius(CornerRadius::same(7));
     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+fn btn_secondary_lg(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let p = theme::palette();
+    let btn = egui::Button::new(RichText::new(text).strong().size(13.5).color(p.btn_sec_fg))
+        .fill(p.btn_sec_bg)
+        .stroke(Stroke::new(1.0_f32, p.btn_sec_border))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(Vec2::new(0.0, 34.0));
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn btn_danger(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(text).strong().color(Color32::from_rgb(254, 202, 202)))
-        .fill(Color32::from_rgb(69, 26, 26))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(185, 28, 28)))
+    let p = theme::palette();
+    let btn = egui::Button::new(RichText::new(text).strong().color(p.danger_fg))
+        .fill(p.danger_bg)
+        .stroke(Stroke::new(1.0_f32, p.danger_border))
         .corner_radius(CornerRadius::same(7));
     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn btn_danger_enabled(ui: &mut egui::Ui, enabled: bool, text: &str) -> egui::Response {
+    let p = theme::palette();
     let btn = egui::Button::new(RichText::new(text).strong().color(Color32::WHITE))
-        .fill(Color32::from_rgb(220, 38, 38))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(248, 113, 113)))
+        .fill(p.accent_red)
+        .stroke(Stroke::new(1.0_f32, p.accent_red_hover))
         .corner_radius(CornerRadius::same(7));
     ui.add_enabled(enabled, btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn btn_copy_chip(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    let btn = egui::Button::new(RichText::new(text).monospace().size(11.0).color(Color32::from_rgb(147, 197, 253)))
-        .fill(Color32::from_rgb(19, 34, 48))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(43, 68, 92)))
+    let p = theme::palette();
+    let btn = egui::Button::new(RichText::new(text).monospace().size(11.0).color(p.copy_chip_fg))
+        .fill(p.copy_chip_bg)
+        .stroke(Stroke::new(1.0_f32, p.copy_chip_border))
         .corner_radius(CornerRadius::same(6))
         .min_size(Vec2::new(0.0, 22.0));
     ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn tab_pill_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let p = theme::palette();
     let (fg, bg, brd) = if active {
-        (
-            Color32::from_rgb(110, 231, 183),
-            Color32::from_rgb(18, 41, 38),
-            Color32::from_rgb(16, 185, 129),
-        )
+        (p.tab_active_fg, p.tab_active_bg, p.tab_active_border)
     } else {
-        (
-            Color32::from_rgb(180, 194, 208),
-            Color32::from_rgb(20, 31, 42),
-            Color32::from_rgb(36, 54, 71),
-        )
+        (p.tab_inactive_fg, p.tab_inactive_bg, p.tab_inactive_border)
     };
     let btn = egui::Button::new(RichText::new(label).strong().size(12.5).color(fg))
         .fill(bg)
@@ -3799,12 +3949,13 @@ fn tab_pill_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response 
 }
 
 fn dm_cell(ui: &mut egui::Ui, label: &str, val: &str) {
+    let p = theme::palette();
     egui::Frame::new()
-        .fill(Color32::from_rgb(9, 15, 20))
+        .fill(p.inset_bg)
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(4, 3))
         .show(ui, |ui| {
-            ui.add(egui::Label::new(RichText::new(label).size(9.5).color(Color32::from_rgb(140, 159, 179))).truncate());
+            ui.add(egui::Label::new(RichText::new(label).size(9.5).color(p.text_muted)).truncate());
             ui.add(egui::Label::new(RichText::new(val).strong().size(11.0)).truncate());
         });
 }
@@ -3871,21 +4022,22 @@ fn render_skill_chip_btn(
     icon_id: i32,
     text: &str,
 ) -> Option<egui::Rect> {
+    let p = theme::palette();
     atomic_icon_button(
         ui,
         ctx,
         img_cache,
         icon_id,
-        RichText::new(text).size(12.0).color(Color32::from_rgb(226, 232, 240)),
+        RichText::new(text).size(12.0).color(p.skill_chip_fg),
         16.0,
         7.0,
         3.0,
         6,
-        Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-        Color32::from_rgba_unmultiplied(255, 255, 255, 34),
-        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42)),
-        Stroke::new(1.0_f32, Color32::from_rgb(52, 211, 153)),
-        Color32::from_rgb(251, 191, 36),
+        p.skill_chip_bg,
+        p.skill_chip_hover,
+        Stroke::new(1.0_f32, p.skill_chip_border),
+        Stroke::new(1.0_f32, p.accent_green_hover),
+        p.accent_red_text,
     )
 }
 
@@ -3898,6 +4050,7 @@ fn mini_skill_button(
     bg: Color32,
     fg: Color32,
 ) -> Option<egui::Rect> {
+    let p = theme::palette();
     atomic_icon_button(
         ui,
         ctx,
@@ -3911,7 +4064,7 @@ fn mini_skill_button(
         bg,
         bg,
         Stroke::NONE,
-        Stroke::new(1.0_f32, Color32::from_rgb(52, 211, 153)),
+        Stroke::new(1.0_f32, p.accent_green_hover),
         fg,
     )
 }
@@ -4004,10 +4157,11 @@ fn render_skill_pill(
         ))
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     let hovered = click.hovered();
+    let p = theme::palette();
     let final_brd = if selected {
-        Color32::from_rgb(16, 185, 129)
+        p.accent_green
     } else if hovered {
-        Color32::from_rgb(52, 211, 153)
+        p.accent_green_hover
     } else {
         brd
     };

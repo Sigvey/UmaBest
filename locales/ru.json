@@ -255,6 +255,13 @@
     "settings.excluded_title": "Исключённые персонажи",
     "settings.excluded_none": "Нет исключённых персонажей.",
     "settings.excluded_restore": "↺ {0} (#{1} — вернуть)",
+    "settings.theme_title": "Тема оформления",
+    "theme.dark": "Тёмная",
+    "theme.light": "Светлая",
+    "theme.switch_to_light": "Переключить на светлую тему",
+    "theme.switch_to_dark": "Переключить на тёмную тему",
+    "toast.theme_changed": "Тема оформления: {0}",
+    "lang.switch_tooltip": "Язык: {0} (нажмите для переключения)",
 
     "wizard.title": "Первичная настройка UmaBest",
     "wizard.subtitle": "Быстрая подготовка к работе — занимает меньше минуты.",

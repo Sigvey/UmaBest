@@ -14,6 +14,7 @@ mod score_engine;
 mod skill_desc;
 mod skill_eval;
 mod sqlite_native;
+mod theme;
 mod ui;
 mod umadump_loader;
 mod umadump_runner;
@@ -81,63 +82,7 @@ fn configure_fonts(ctx: &egui::Context) {
 }
 
 fn configure_theme(ctx: &egui::Context) {
-    use egui::{Color32, CornerRadius, Margin, Stroke, Vec2};
-    let mut style = (*ctx.style()).clone();
-    let mut v = egui::Visuals::dark();
-
-    v.panel_fill = Color32::from_rgb(11, 17, 22);
-    v.window_fill = Color32::from_rgb(14, 21, 28);
-    v.extreme_bg_color = Color32::from_rgb(9, 14, 19);
-    v.faint_bg_color = Color32::from_rgb(16, 25, 34);
-    v.code_bg_color = Color32::from_rgb(9, 15, 21);
-    v.window_stroke = Stroke::new(1.0_f32, Color32::from_rgb(42, 62, 82));
-    v.window_corner_radius = CornerRadius::same(12);
-
-    v.widgets.noninteractive.bg_fill = Color32::from_rgb(18, 27, 35);
-    v.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(18, 27, 35);
-    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(31, 46, 61));
-    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(226, 232, 240));
-    v.widgets.noninteractive.corner_radius = CornerRadius::same(6);
-
-    v.widgets.inactive.bg_fill = Color32::from_rgb(24, 36, 48);
-    v.widgets.inactive.weak_bg_fill = Color32::from_rgb(22, 34, 46);
-    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(45, 64, 84));
-    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(226, 232, 240));
-    v.widgets.inactive.corner_radius = CornerRadius::same(7);
-
-    v.widgets.hovered.bg_fill = Color32::from_rgb(32, 49, 66);
-    v.widgets.hovered.weak_bg_fill = Color32::from_rgb(32, 49, 66);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(52, 211, 153));
-    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    v.widgets.hovered.corner_radius = CornerRadius::same(7);
-    v.widgets.hovered.expansion = 0.0_f32;
-
-    v.widgets.active.bg_fill = Color32::from_rgb(18, 52, 44);
-    v.widgets.active.weak_bg_fill = Color32::from_rgb(18, 52, 44);
-    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(16, 185, 129));
-    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    v.widgets.active.corner_radius = CornerRadius::same(7);
-    v.widgets.active.expansion = 0.0_f32;
-
-    v.widgets.open.bg_fill = Color32::from_rgb(28, 43, 58);
-    v.widgets.open.weak_bg_fill = Color32::from_rgb(28, 43, 58);
-    v.widgets.open.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(52, 211, 153));
-    v.widgets.open.fg_stroke = Stroke::new(1.0_f32, Color32::WHITE);
-    v.widgets.open.corner_radius = CornerRadius::same(7);
-
-    v.selection.bg_fill = Color32::from_rgba_unmultiplied(16, 185, 129, 75);
-    v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(52, 211, 153));
-    v.override_text_color = Some(Color32::from_rgb(226, 232, 240));
-
-    style.visuals = v;
-    style.spacing.button_padding = Vec2::new(11.0, 5.5);
-    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-    style.spacing.window_margin = Margin::same(14);
-    style.spacing.scroll = egui::style::ScrollStyle::floating();
-
-    ctx.set_theme(egui::ThemePreference::Dark);
-    ctx.set_style_of(egui::Theme::Dark, style.clone());
-    ctx.set_style_of(egui::Theme::Light, style);
+    theme::apply_to_egui(ctx, theme::current_mode());
 }
 
 fn run_self_test(out_path: &str, app_dir: PathBuf) {
@@ -227,7 +172,7 @@ fn build_app_icon() -> egui::IconData {
         };
     }
     egui::IconData {
-        rgba: vec![16, 185, 129, 255],
+        rgba: vec![33, 149, 68, 255],
         width: 1,
         height: 1,
     }
