@@ -25,6 +25,18 @@ $builtExe = Join-Path $root "target\$target\release\umabest.exe"
 $outExe = Join-Path $root "UmaBest.exe"
 
 Write-Host "Building UmaBest (Rust / eframe native GUI)..."
+$rcPath = Join-Path $root "assets\app.rc"
+$assetsDir = Join-Path $root "assets"
+$targetDir = Join-Path $root "target"
+New-Item -ItemType Directory -Force -Path $targetDir | Out-Null
+$iconObj = Join-Path $targetDir "app_icon.o"
+if (Test-Path $rcPath) {
+    & llvm-windres --input $rcPath --output $iconObj --output-format coff --target pe-x86-64 --include-dir $assetsDir
+    if ($LASTEXITCODE -ne 0) {
+        throw "llvm-windres failed with exit code $LASTEXITCODE"
+    }
+    $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_RUSTFLAGS = "-C link-arg=$($iconObj -replace '\\','/')"
+}
 Push-Location $root
 try {
     & cargo build --release --target $target --offline

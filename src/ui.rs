@@ -218,6 +218,7 @@ fn apply_friend_enrichments(acc: &mut AccountData, cache: &HashMap<i64, UmaMoeCa
 pub struct UmaBestApp {
     core: AppCore,
     img_cache: ImageCache,
+    logo_tex: Option<egui::TextureHandle>,
     active_tab: ActiveTab,
     acc_subtab: AccountSubTab,
     modal_slot_key: Option<String>,
@@ -279,6 +280,14 @@ impl Drop for UmaBestApp {
 impl UmaBestApp {
     pub fn new(app_dir: PathBuf, ctx: egui::Context) -> Self {
         let core = AppCore::load_from_disk(app_dir);
+        let logo_tex = image::load_from_memory(include_bytes!("../assets/logo.png"))
+            .ok()
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                ctx.load_texture("app_brand_logo", color_img, egui::TextureOptions::LINEAR)
+            });
         let img_cache = ImageCache::new(&core.cache_dir, ctx);
         let (bg_tx, bg_rx) = mpsc::channel();
         let dumper_found = core.dumper.get_status().exe_found;
@@ -306,6 +315,7 @@ impl UmaBestApp {
             },
             core,
             img_cache,
+            logo_tex,
             active_tab: ActiveTab::Plan,
             acc_subtab: AccountSubTab::Cards,
             modal_slot_key: None,
@@ -690,13 +700,17 @@ impl eframe::App for UmaBestApp {
                         }
                     },
                     |ui| {
-                        egui::Frame::new()
-                            .fill(Color32::from_rgb(16, 185, 129))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(Margin::symmetric(9, 6))
-                            .show(ui, |ui| {
-                                ui.label(RichText::new("UB").strong().size(15.0).color(Color32::from_rgb(6, 33, 25)));
-                            });
+                        if let Some(tex) = &self.logo_tex {
+                            ui.add(egui::Image::new((tex.id(), tex.size_vec2())).fit_to_exact_size(Vec2::new(40.0, 40.0)));
+                        } else {
+                            egui::Frame::new()
+                                .fill(Color32::from_rgb(16, 185, 129))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(9, 6))
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("UB").strong().size(15.0).color(Color32::from_rgb(6, 33, 25)));
+                                });
+                        }
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("UmaBest").strong().size(17.0).color(Color32::WHITE));
