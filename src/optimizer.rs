@@ -5,23 +5,26 @@ use crate::i18n;
 use crate::master_db::compute_support_effects;
 use crate::models::*;
 use crate::parent_opt::{
-    build_parent_plan, get_pink_distance_factor_name, get_pink_surface_factor_name, required_stars_for_aptitude,
+    build_parent_plan, estimate_parent_pair_dist_s_prob, get_pink_distance_factor_name,
+    get_pink_surface_factor_name, required_stars_for_aptitude,
 };
 use crate::score_engine::{
     apply_race_outcome_to_breakdown, compute_account_support_bonus_pct, compute_additive_multiplier,
-    compute_opponent_bonus_pct_scaled, compute_runner_race_strength, compute_runner_score,
-    compute_total_team_multiplier, estimate_runner_rank_score, expected_streak_bonus_pct,
-    score_category_race, AVG_OPPONENT_RATING_FACTOR, DEFAULT_WIN_STREAK_PCT,
-    TOP_OPPONENT_RATING_FACTOR,
+    compute_course_pool_stamina_survival, compute_marginal_rank_value, compute_opponent_bonus_pct_scaled,
+    compute_positioning_and_start_stats, compute_runner_race_strength, compute_runner_score,
+    compute_skill_activation_variance, compute_total_team_multiplier, estimate_pool_required_stamina,
+    estimate_runner_rank_score, evaluate_team_15_weekly_peak, SlotRunnerSummary,
+    DEFAULT_WIN_STREAK_PCT, TOP_OPPONENT_RATING_FACTOR, WEEKLY_HIGH_SCORE_Z,
 };
 use crate::skill_desc::populate_skill_item;
-use crate::skill_eval::{evaluate_skill, evaluate_skill_default, SkillEvaluation};
-use crate::training_sim::{parse_blue_sparks, simulate_career, SimCard};
+use crate::skill_eval::{
+    deck_hint_availability_prob, evaluate_skill, evaluate_skill_default, expected_skill_sp_cost,
+    solve_mckp_skills, MckpCandidate, SkillEvaluation,
+};
+use crate::training_sim::{parse_blue_sparks, simulate_career_mc, SimCard};
 use chrono::Local;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-
-const HIGHROLL_BASE_FACTOR: f64 = 1.10;
 
 #[derive(Clone, Debug, Default)]
 pub struct OptProgress {
@@ -37,8 +40,40 @@ struct CandidateEval {
     category_index: usize,
     style_id: i32,
     score: f64,
+    race_strength: f64,
+    projected_rank_score: i32,
+    surf_apt: i32,
+    dist_apt: i32,
+    dist_s_prob: f64,
+    st_apt: i32,
+    proj_spd: i32,
+    proj_wit: i32,
+    skill_pts: f64,
+    skill_var: f64,
+    has_concentration: bool,
+    inheritance_tax: f64,
     unique_name: String,
     awakening_notes: Vec<String>,
+}
+
+impl CandidateEval {
+    fn to_slot_summary(&self) -> SlotRunnerSummary {
+        SlotRunnerSummary {
+            style_id: self.style_id,
+            race_strength: self.race_strength,
+            rank_score: self.projected_rank_score,
+            surf_apt: self.surf_apt,
+            dist_apt: self.dist_apt,
+            dist_s_prob: self.dist_s_prob,
+            st_apt: self.st_apt,
+            speed: self.proj_spd,
+            wit: self.proj_wit,
+            skill_pts: self.skill_pts,
+            skill_var: self.skill_var,
+            has_concentration: self.has_concentration,
+            extra_penalty_base: self.inheritance_tax,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -63,7 +98,31 @@ struct VetEval<'a> {
     breakdown: TtScoreBreakdown,
     has_concentration: bool,
     race_strength: f64,
+    surf_apt: i32,
+    dist_apt: i32,
+    st_apt: i32,
+    skill_var: f64,
     warnings: String,
+}
+
+impl<'a> VetEval<'a> {
+    fn to_slot_summary(&self) -> SlotRunnerSummary {
+        SlotRunnerSummary {
+            style_id: self.style_id,
+            race_strength: self.race_strength,
+            rank_score: self.vet.rank_score,
+            surf_apt: self.surf_apt,
+            dist_apt: self.dist_apt,
+            dist_s_prob: if self.dist_apt >= 8 { 1.0 } else { 0.0 },
+            st_apt: self.st_apt,
+            speed: self.vet.speed,
+            wit: self.vet.wiz,
+            skill_pts: self.breakdown.skill_activation_pts,
+            skill_var: self.skill_var,
+            has_concentration: self.has_concentration,
+            extra_penalty_base: 0.0,
+        }
+    }
 }
 
 pub fn build_optimal_plan(
@@ -158,7 +217,25 @@ where
     let excluded: HashSet<i32> = config.excluded_chara_ids.iter().copied().collect();
     let pinned = &config.pinned_slots;
     let max_owned_pink = compute_max_owned_pink(account);
-    let est_team_mult = compute_total_team_multiplier(support_bonus_pct, 165.0, DEFAULT_WIN_STREAK_PCT);
+    let est_team_rating: i32 = {
+        let mut best_by_chara: HashMap<i32, i32> = HashMap::new();
+        for v in &account.veterans {
+            best_by_chara
+                .entry(v.chara_id)
+                .and_modify(|r| {
+                    if v.rank_score > *r {
+                        *r = v.rank_score;
+                    }
+                })
+                .or_insert(v.rank_score);
+        }
+        let mut ranks: Vec<i32> = best_by_chara.into_values().collect();
+        ranks.sort_unstable_by(|a, b| b.cmp(a));
+        ranks.into_iter().take(15).sum::<i32>().max(280_000)
+    };
+    let est_opp_pct = compute_opponent_bonus_pct_scaled(est_team_rating, TOP_OPPONENT_RATING_FACTOR);
+    let est_team_mult = compute_total_team_multiplier(support_bonus_pct, est_opp_pct, DEFAULT_WIN_STREAK_PCT);
+    let marginal_rank_w = compute_marginal_rank_value(est_team_rating, support_bonus_pct, 15_500.0, 3800.0);
 
     let eligible_cards: Vec<&OwnedCard> = account
         .owned_cards
@@ -186,7 +263,8 @@ where
         for _ in 0..num_threads {
             handles.push(scope.spawn(|| {
                 let mut local_aff = AffinityCalculator::new(master);
-                let deck_opt = SupportDeckOptimizer::new(master);
+                let mut deck_opt = SupportDeckOptimizer::new(master);
+                deck_opt.set_marginal_rank_weight(marginal_rank_w);
                 let mut deck_cache: HashMap<i64, SupportDeckPlan> = HashMap::new();
                 let mut deck_pool_cache: HashMap<i64, BaseDeckPool> = HashMap::new();
                 let mut p1_cache: HashMap<i64, Option<LocalParentOption>> = HashMap::new();
@@ -239,6 +317,7 @@ where
                                 &mut deck_pool_cache,
                                 &mut p1_cache,
                                 est_team_mult,
+                                marginal_rank_w,
                                 &search_scenarios,
                             );
                             results.push(ev);
@@ -280,14 +359,22 @@ where
         detail: "15 slots".to_string(),
     });
 
-    let assigned = solve_global_assignment(&pool, pinned, &config.style_overrides, config.prefer_style_diversity);
+    let assigned = solve_global_assignment(
+        &pool,
+        pinned,
+        &config.style_overrides,
+        config.prefer_style_diversity,
+        support_bonus_pct,
+    );
 
-    let deck_opt = SupportDeckOptimizer::new(master);
+    let mut deck_opt = SupportDeckOptimizer::new(master);
+    deck_opt.set_marginal_rank_weight(marginal_rank_w);
     let mut affinity = AffinityCalculator::new(master);
     let mut deck_pool_cache: HashMap<i64, BaseDeckPool> = HashMap::new();
     let mut any_prev_better = false;
     let mut per_cat_runner_strengths: Vec<Vec<f64>> = Vec::with_capacity(5);
     let mut per_cat_dist_apts: Vec<Vec<i32>> = Vec::with_capacity(5);
+    let mut per_cat_dist_s_probs: Vec<Vec<f64>> = Vec::with_capacity(5);
     let mut per_cat_eval_lists: Vec<Vec<(Vec<SkillEvaluation>, bool)>> = Vec::with_capacity(5);
     let mut per_cat_style_clash: Vec<Vec<bool>> = Vec::with_capacity(5);
 
@@ -341,6 +428,7 @@ where
 
             let mc = ce.card.master.as_ref().unwrap();
             let parents = build_parent_plan(master, &mut affinity, mc, account, cat, eff_style, sel_p1, cached_moe, sel_p2);
+            let (p_dist_s, comb_aff) = estimate_parent_pair_dist_s_prob(mc, &parents, cat);
             let has_clash = style_counts.get(&eff_style).copied().unwrap_or(0) > 1;
 
             let base_surf = mc.get_surface_aptitude(cat);
@@ -368,25 +456,32 @@ where
                     true,
                 );
                 let (proj_stats, sp_budget) = simulate_with_parents(
+                    master,
                     Some(mc),
                     ce.card.rarity,
                     &deck,
                     parents.parent_1.as_ref(),
                     parents.selected_rental_parent_2.as_ref(),
                     cat,
+                    eff_style,
                     Some(&sc_obj),
+                    comb_aff,
+                    48,
                 );
                 let proj_wit = proj_stats.get("Wit").copied().unwrap_or(900);
                 let rec_skills = build_recommended_skills(master, ce, &deck, &parents, cat, eff_style, proj_wit);
                 let budget = ((sp_budget as f64) / 168.0).round() as i32;
-                let eval_list = evaluate_sp_budgeted_skills(master, &rec_skills, sp_budget, &deck, cat, eff_style, proj_wit, ce.card.rarity);
+                let eval_list = evaluate_sp_budgeted_skills(master, &rec_skills, sp_budget, &deck, cat, eff_style, &proj_stats, ce.card.rarity);
                 let has_conc = has_concentration_skill(&eval_list);
+                let pool = &master.track_pools[cat.min(4)];
 
                 let mut bd = compute_runner_score(
+                    pool,
                     cat,
                     eff_style,
                     eff_surf,
                     eff_dist,
+                    p_dist_s,
                     eff_st,
                     proj_stats["Speed"],
                     proj_stats["Stamina"],
@@ -404,27 +499,37 @@ where
                 bd.estimated_sp_budget = sp_budget;
                 bd.support_bonus_pct_real = support_bonus_pct;
 
-                let mut rec_red = 0.0;
+                let mut rec_hp_pct = 0.0;
                 let mut race_perf = 0.0;
                 for se in &eval_list {
                     if se.is_compatible {
                         race_perf += se.race_perf_bonus * se.effective_proc_prob;
                         if se.is_recovery {
-                            rec_red += (if se.is_gold_or_evolved { 175.0 } else { 65.0 }) * se.effective_proc_prob;
+                            let hp = if se.recovery_hp_pct > 0.0 {
+                                se.recovery_hp_pct
+                            } else if se.is_gold_or_evolved {
+                                0.055
+                            } else {
+                                0.015
+                            };
+                            rec_hp_pct += hp * se.effective_proc_prob;
                         }
                     }
                 }
                 let race_strength = compute_runner_race_strength(
+                    pool,
                     cat,
+                    eff_style,
                     eff_surf,
                     eff_dist,
+                    p_dist_s,
                     eff_st,
                     proj_stats["Speed"],
                     proj_stats["Stamina"],
                     proj_stats["Power"],
                     proj_stats["Guts"],
                     proj_wit,
-                    rec_red,
+                    rec_hp_pct,
                     race_perf,
                 );
                 let proj_rank = estimate_runner_rank_score(
@@ -432,7 +537,7 @@ where
                     &proj_stats,
                     &eval_list,
                     ce.card.rarity,
-                    ce.card.rarity.max(3),
+                    if ce.card.rarity >= 3 { 6 } else { 5 },
                 );
 
                 let my_idx = evals_by_scen.len();
@@ -477,6 +582,11 @@ where
             let u_sk_icon = master.skills.get(&mc.unique_skill_id).map(|s| s.icon_id).unwrap_or(0);
             let u_eval = evaluate_skill(master, mc.unique_skill_id, cat, eff_style, win_wit, ce.card.rarity, ce.card.rarity.max(3));
 
+            let mut parents_final = parents;
+            if !win_deck.recommended_blue_sparks.is_empty() {
+                parents_final.ideal_parent_2.needed_blue_priority = win_deck.recommended_blue_sparks.clone();
+            }
+
             let rp = RunnerPlan {
                 slot_key: slot_key.clone(),
                 category_index: cat,
@@ -502,7 +612,7 @@ where
                 awakening_notes: ce.awakening_notes.clone(),
                 awakening_unlock_items: build_locked_awakening_items(master, &ce.card, cat, eff_style, win_wit),
                 deck: win_deck.clone(),
-                parents,
+                parents: parents_final,
                 all_aptitudes: build_all_aptitudes(mc),
                 target_stats: build_target_stats(cat, win_scen),
                 projected_stats: win_stats.clone(),
@@ -540,6 +650,7 @@ where
 
         let mut strengths = Vec::with_capacity(3);
         let mut dist_apts = Vec::with_capacity(3);
+        let mut dist_s_probs = Vec::with_capacity(3);
         let mut evals_cat = Vec::with_capacity(3);
         let mut clashes_cat = Vec::with_capacity(3);
 
@@ -554,6 +665,7 @@ where
                     .map(|m| m.get_distance_aptitude(cat).max(7))
                     .unwrap_or(7),
             );
+            dist_s_probs.push((rp.parents.dist_s_prob_pct as f64) / 100.0);
 
             if let Some(evals_by_scen) = per_runner_scen_evals.get_mut(&rp.card_id) {
                 let win_eval = evals_by_scen
@@ -623,6 +735,7 @@ where
         plan.categories.push(cp);
         per_cat_runner_strengths.push(strengths);
         per_cat_dist_apts.push(dist_apts);
+        per_cat_dist_s_probs.push(dist_s_probs);
         per_cat_eval_lists.push(evals_cat);
         per_cat_style_clash.push(clashes_cat);
     }
@@ -633,34 +746,47 @@ where
         detail: String::new(),
     });
 
-    // Finalize Plan with 12-runner Plackett-Luce race model & dual metrics (Average + Weekly High-Roll)
-    let planned_team_rating: i32 = plan
-        .categories
-        .iter()
-        .flat_map(|c| &c.runners)
-        .map(|r| r.projected_rank_score)
-        .sum();
-    plan.planned_team_rating = planned_team_rating;
-    plan.planned_team_rank = master.resolve_team_rank(planned_team_rating);
-    plan.opponent_bonus_pct = compute_opponent_bonus_pct_scaled(planned_team_rating, TOP_OPPONENT_RATING_FACTOR);
-    let opp_avg_plan = compute_opponent_bonus_pct_scaled(planned_team_rating, AVG_OPPONENT_RATING_FACTOR);
-
-    let mut plan_p_wins = Vec::with_capacity(5);
-    let mut plan_outcomes = Vec::with_capacity(5);
-    for cat in 0..plan.categories.len() {
-        let out = score_category_race(
-            &per_cat_runner_strengths[cat],
-            &per_cat_dist_apts[cat],
-            (planned_team_rating as f64 * AVG_OPPONENT_RATING_FACTOR).round() as i32,
-        );
-        plan_p_wins.push(out.p_win);
-        plan_outcomes.push(out);
+    // Finalize Plan with 12-runner Plackett-Luce race model & exact Weekly Extreme-Value Statistics
+    let mut plan_grid: [[Option<SlotRunnerSummary>; 3]; 5] = [[None; 3]; 5];
+    for cat in 0..plan.categories.len().min(5) {
+        let cp = &plan.categories[cat];
+        for (i, rp) in cp.runners.iter().take(3).enumerate() {
+            let surf_apt = master
+                .cards
+                .get(&rp.card_id)
+                .map(|m| m.get_surface_aptitude(cat).max(7))
+                .unwrap_or(7);
+            let st_apt = master
+                .cards
+                .get(&rp.card_id)
+                .map(|m| m.get_style_aptitude(rp.style_id).max(7))
+                .unwrap_or(7);
+            let (ref evals, has_conc) = per_cat_eval_lists[cat][i];
+            plan_grid[cat][i] = Some(SlotRunnerSummary {
+                style_id: rp.style_id,
+                race_strength: per_cat_runner_strengths[cat][i],
+                rank_score: rp.projected_rank_score,
+                surf_apt,
+                dist_apt: per_cat_dist_apts[cat][i],
+                dist_s_prob: per_cat_dist_s_probs[cat][i],
+                st_apt,
+                speed: rp.projected_stats.get("Speed").copied().unwrap_or(1200),
+                wit: rp.projected_stats.get("Wit").copied().unwrap_or(900),
+                skill_pts: rp.score_breakdown.skill_activation_pts,
+                skill_var: compute_skill_activation_variance(evals),
+                has_concentration: has_conc,
+                extra_penalty_base: 0.0,
+            });
+        }
     }
-    let avg_streak_plan = expected_streak_bonus_pct(&plan_p_wins);
-    let avg_mult_plan = compute_total_team_multiplier(support_bonus_pct, opp_avg_plan, avg_streak_plan);
-    let hi_mult_plan = compute_total_team_multiplier(support_bonus_pct, plan.opponent_bonus_pct, DEFAULT_WIN_STREAK_PCT);
-    plan.win_streak_bonus_pct = DEFAULT_WIN_STREAK_PCT;
-    plan.team_score_multiplier = hi_mult_plan;
+
+    let peak_eval = evaluate_team_15_weekly_peak(&plan_grid, support_bonus_pct, config.prefer_style_diversity, true);
+
+    plan.planned_team_rating = peak_eval.team_rating;
+    plan.planned_team_rank = master.resolve_team_rank(peak_eval.team_rating);
+    plan.opponent_bonus_pct = peak_eval.opp_bonus_pct;
+    plan.win_streak_bonus_pct = peak_eval.streak_bonus_pct;
+    plan.team_score_multiplier = peak_eval.team_multiplier;
 
     let mut total_avg_plan = 0.0;
     let mut total_hi_plan = 0.0;
@@ -668,7 +794,7 @@ where
 
     for cat in 0..plan.categories.len() {
         let cp = &mut plan.categories[cat];
-        let outcome = &plan_outcomes[cat];
+        let outcome = &peak_eval.outcomes[cat];
         cp.win_prob_pct = (outcome.p_win * 100.0).round() as i32;
 
         let mut cat_avg_sum = 0.0;
@@ -685,7 +811,7 @@ where
 
             apply_race_outcome_to_breakdown(
                 &mut rp.score_breakdown,
-                outcome.runner_placement_pts[i],
+                outcome.runner_placement_pts[i] + outcome.runner_win_margin_pts[i],
                 outcome.runner_std_time_pts[i],
                 rp.projected_stats.get("Wit").copied().unwrap_or(900),
                 rp.projected_stats.get("Speed").copied().unwrap_or(1200),
@@ -693,11 +819,12 @@ where
                 *has_conc,
                 has_clash,
                 rp.is_ace,
-                avg_mult_plan,
+                peak_eval.team_multiplier,
             );
-            let avg_runner = rp.score_breakdown.multiplied_total_pts;
-            let hi_eff_mult = compute_additive_multiplier(hi_mult_plan, rp.is_ace);
-            let hi_runner = (rp.score_breakdown.base_total_pts * HIGHROLL_BASE_FACTOR * hi_eff_mult).round();
+            let avg_runner = peak_eval.runner_avg[cat][i].round();
+            let hi_runner = peak_eval.runner_peak[cat][i].round();
+            let sig_r = peak_eval.runner_sigma[cat][i];
+            let hi_eff_mult = compute_additive_multiplier(peak_eval.team_multiplier, rp.is_ace);
 
             let old_mult = compute_additive_multiplier(est_team_mult, rp.is_ace);
             let scale = if old_mult > 0.0 { hi_eff_mult / old_mult } else { 1.0 };
@@ -707,11 +834,10 @@ where
                 sc_cmp.diff_vs_latest = (sc_cmp.diff_vs_latest * scale).round();
             }
 
-            // Displayed runner TT reflects Weekly High-Score contribution so category & total sums reconcile cleanly
             rp.score_breakdown.support_bonus_pct_real = support_bonus_pct;
             rp.score_breakdown.multiplied_total_pts = hi_runner;
-            rp.score_breakdown.score_range_low = (avg_runner * 0.88).round();
-            rp.score_breakdown.score_range_high = (hi_runner * 1.06).round();
+            rp.score_breakdown.score_range_low = (avg_runner - 1.0 * sig_r).max(0.0).round();
+            rp.score_breakdown.score_range_high = (hi_runner + 0.75 * sig_r).round();
             rp.expected_tt_score = hi_runner;
 
             total_base_plan += rp.score_breakdown.base_total_pts + rp.score_breakdown.ace_bonus_pts;
@@ -719,7 +845,11 @@ where
             cat_hi_sum += hi_runner;
         }
 
-        let ratio = if est_team_mult > 0.0 { hi_mult_plan / est_team_mult } else { 1.0 };
+        let ratio = if est_team_mult > 0.0 {
+            peak_eval.team_multiplier / est_team_mult
+        } else {
+            1.0
+        };
         for sc_cmp in &mut cp.scenario_comparisons {
             sc_cmp.expected_tt_score = (sc_cmp.expected_tt_score * ratio).round();
             sc_cmp.diff_vs_latest = (sc_cmp.diff_vs_latest * ratio).round();
@@ -727,13 +857,8 @@ where
         cp.latest_scenario_score = (cp.latest_scenario_score * ratio).round();
         cp.scenario_score_diff = (cp.scenario_score_diff * ratio).round();
 
-        let p_match_share = 2000.0 * outcome.p_win * (1.0 + opp_avg_plan / 100.0);
-        let avg_sweep_pts = outcome.sweep_bonus_base * avg_mult_plan;
-        let hi_sweep_pts = (outcome.sweep_bonus_base * 1.25).min(5000.0) * hi_mult_plan;
-        let hi_match_share = 2000.0 * (1.0 + plan.opponent_bonus_pct / 100.0);
-
-        cp.avg_category_score = (cat_avg_sum + avg_sweep_pts + p_match_share).round();
-        cp.category_team_bonus_pts = (hi_sweep_pts + hi_match_share).round();
+        cp.avg_category_score = (cat_avg_sum + peak_eval.cat_bonus_avg[cat]).round();
+        cp.category_team_bonus_pts = peak_eval.cat_bonus_peak[cat].round();
         cp.total_category_score = (cat_hi_sum + cp.category_team_bonus_pts).round();
 
         total_base_plan += outcome.sweep_bonus_base + 2000.0;
@@ -777,23 +902,48 @@ where
     Some(plan)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn simulate_with_parents(
+    master: &MasterData,
     mc: Option<&MasterCard>,
     rarity: i32,
     deck: &SupportDeckPlan,
     p1: Option<&LocalParentOption>,
     p2: Option<&UmaMoeCandidate>,
     cat_index: usize,
+    style_id: i32,
     scen: Option<&MasterScenario>,
+    affinity_score: i32,
+    rollouts: usize,
 ) -> (HashMap<String, i32>, i32) {
     let sim_cards: Vec<SimCard> = deck
         .cards
         .iter()
         .map(|c| SimCard::from_deck_entry(c, None))
         .collect();
-    let blues = parse_blue_sparks(p1, p2, cat_index);
-    let rec_hint = if cat_index >= 2 { 90.0 } else { 0.0 };
-    let res = simulate_career(&sim_cards, mc, rarity, blues, cat_index, scen, rec_hint);
+    let rec_sum: f64 = deck.recommended_blue_array.iter().sum();
+    let blues = if p2.is_some_and(|u| !u.blue_tags.is_empty()) || rec_sum <= 1.0 {
+        parse_blue_sparks(p1, p2, cat_index)
+    } else {
+        let p1_only = parse_blue_sparks(p1, Some(&UmaMoeCandidate { blue_tags: vec!["x 0★".into()], ..Default::default() }), cat_index);
+        let mut blended = [0.0_f64; 5];
+        for s in 0..5 {
+            blended[s] = p1_only[s] + 0.5 * deck.recommended_blue_array[s];
+        }
+        blended
+    };
+    let pool = &master.track_pools[cat_index.min(4)];
+    let target_spd = scen.map(|s| s.cap_speed).unwrap_or(1500);
+    let rec_hp_hint = if cat_index >= 2 { 0.055 } else { 0.0 };
+    let target_sta = Some(estimate_pool_required_stamina(
+        pool,
+        cat_index,
+        style_id,
+        target_spd,
+        620,
+        rec_hp_hint,
+    ));
+    let res = simulate_career_mc(&sim_cards, mc, rarity, blues, cat_index, scen, 0.0, target_sta, affinity_score, rollouts);
     let mut map = HashMap::new();
     map.insert("Speed".into(), res.stats[0]);
     map.insert("Stamina".into(), res.stats[1]);
@@ -816,6 +966,7 @@ fn evaluate_card_for_slot(
     deck_pool_cache: &mut HashMap<i64, BaseDeckPool>,
     p1_cache: &mut HashMap<i64, Option<LocalParentOption>>,
     team_multiplier: f64,
+    marginal_rank_weight: f64,
     search_scenarios: &[i32],
 ) -> CandidateEval {
     let mc = oc.master.as_ref().unwrap();
@@ -824,6 +975,18 @@ fn evaluate_card_for_slot(
         category_index: cat,
         style_id,
         score: 0.0,
+        race_strength: 3800.0,
+        projected_rank_score: 20_000,
+        surf_apt: mc.get_surface_aptitude(cat).max(7),
+        dist_apt: mc.get_distance_aptitude(cat).max(7),
+        dist_s_prob: 0.35,
+        st_apt: mc.get_style_aptitude(style_id).max(7),
+        proj_spd: 1400,
+        proj_wit: 1000,
+        skill_pts: 0.0,
+        skill_var: 0.0,
+        has_concentration: false,
+        inheritance_tax: 0.0,
         unique_name: master.get_skill_name(mc.unique_skill_id),
         awakening_notes: Vec::new(),
     };
@@ -854,6 +1017,7 @@ fn evaluate_card_for_slot(
     let mut best_wit = 900;
     let mut tmp_parents = ParentPairPlan::default();
     tmp_parents.parent_1 = p1_opt.clone();
+    let (est_dist_s_prob, est_aff) = estimate_parent_pair_dist_s_prob(mc, &tmp_parents, cat);
 
     for &sid in search_scenarios {
         let Some(sc_obj) = master.scenarios.get(&sid) else { continue };
@@ -874,18 +1038,33 @@ fn evaluate_card_for_slot(
             deck_cache.insert(dk_key, dk);
         }
         let deck = deck_cache.get(&dk_key).unwrap();
-        let (proj_stats, sp_budget) = simulate_with_parents(Some(mc), oc.rarity, deck, p1_opt.as_ref(), None, cat, Some(sc_obj));
+        let (proj_stats, sp_budget) = simulate_with_parents(
+            master,
+            Some(mc),
+            oc.rarity,
+            deck,
+            p1_opt.as_ref(),
+            None,
+            cat,
+            style_id,
+            Some(sc_obj),
+            est_aff,
+            16,
+        );
         let proj_wit = proj_stats["Wit"];
 
         let rec_skills = build_recommended_skills(master, &ev, deck, &tmp_parents, cat, style_id, proj_wit);
-        let eval_list = evaluate_sp_budgeted_skills(master, &rec_skills, sp_budget, deck, cat, style_id, proj_wit, oc.rarity);
+        let eval_list = evaluate_sp_budgeted_skills(master, &rec_skills, sp_budget, deck, cat, style_id, &proj_stats, oc.rarity);
         let has_conc = has_concentration_skill(&eval_list);
+        let pool = &master.track_pools[cat.min(4)];
 
         let bd = compute_runner_score(
+            pool,
             cat,
             style_id,
             eff_surf,
             eff_dist,
+            est_dist_s_prob,
             eff_st,
             proj_stats["Speed"],
             proj_stats["Stamina"],
@@ -901,11 +1080,63 @@ fn evaluate_card_for_slot(
             0.0,
         );
 
-        let rank_contrib = estimate_runner_rank_score(master, &proj_stats, &eval_list, oc.rarity, oc.rarity.max(3)) as f64 * 0.08;
+        let mut rec_hp_pct = 0.0;
+        let mut race_perf = 0.0;
+        for se in &eval_list {
+            if se.is_compatible {
+                race_perf += se.race_perf_bonus * se.effective_proc_prob;
+                if se.is_recovery {
+                    let hp = if se.recovery_hp_pct > 0.0 {
+                        se.recovery_hp_pct
+                    } else if se.is_gold_or_evolved {
+                        0.055
+                    } else {
+                        0.015
+                    };
+                    rec_hp_pct += hp * se.effective_proc_prob;
+                }
+            }
+        }
+        let race_strength = compute_runner_race_strength(
+            pool,
+            cat,
+            style_id,
+            eff_surf,
+            eff_dist,
+            est_dist_s_prob,
+            eff_st,
+            proj_stats["Speed"],
+            proj_stats["Stamina"],
+            proj_stats["Power"],
+            proj_stats["Guts"],
+            proj_wit,
+            rec_hp_pct,
+            race_perf,
+        );
+        let rank_score = estimate_runner_rank_score(
+            master,
+            &proj_stats,
+            &eval_list,
+            oc.rarity,
+            if oc.rarity >= 3 { 6 } else { 5 },
+        );
+        let rank_contrib = (rank_score as f64) * marginal_rank_weight;
         let cand_score = bd.base_total_pts + rank_contrib + inheritance_tax;
         if cand_score > best_score {
             best_score = cand_score;
             best_wit = proj_wit;
+            ev.race_strength = race_strength;
+            ev.projected_rank_score = rank_score;
+            ev.surf_apt = eff_surf;
+            ev.dist_apt = eff_dist;
+            ev.dist_s_prob = est_dist_s_prob;
+            ev.st_apt = eff_st;
+            ev.proj_spd = proj_stats["Speed"];
+            ev.proj_wit = proj_wit;
+            ev.skill_pts = bd.skill_activation_pts;
+            ev.skill_var = compute_skill_activation_variance(&eval_list);
+            ev.has_concentration = has_conc;
+            ev.inheritance_tax = inheritance_tax;
         }
     }
 
@@ -924,56 +1155,354 @@ fn evaluate_card_for_slot(
     ev
 }
 
+#[derive(Clone, Copy)]
+struct OptSlotItem {
+    entity_id: i64,
+    chara_id: i32,
+    style_id: i32,
+    scalar_score: f64,
+    summary: SlotRunnerSummary,
+    src_cat: usize,
+    src_style: usize,
+    src_idx: usize,
+}
+
+fn eval_opt_grid(grid: &[[Option<OptSlotItem>; 3]; 5], support_bonus_pct: f64, prefer_diversity: bool) -> f64 {
+    let mut sum_grid = [[None; 3]; 5];
+    for c in 0..5 {
+        for s in 0..3 {
+            sum_grid[c][s] = grid[c][s].map(|it| it.summary);
+        }
+    }
+    evaluate_team_15_weekly_peak(&sum_grid, support_bonus_pct, prefer_diversity, false).objective_score
+}
+
+fn collect_top_opt_cands(
+    list: &[OptSlotItem],
+    forced_style: Option<i32>,
+    max_n: usize,
+    out: &mut [OptSlotItem; 4],
+) -> usize {
+    let mut cnt = 0_usize;
+    for &cand in list {
+        if forced_style.is_some_and(|fst| cand.style_id != fst) {
+            continue;
+        }
+        out[cnt] = cand;
+        cnt += 1;
+        if cnt >= max_n || cnt >= 4 {
+            break;
+        }
+    }
+    cnt
+}
+
+fn optimize_nonlinear_15_slots(
+    grid: &mut [[Option<OptSlotItem>; 3]; 5],
+    cands_by_cat_chara: &[HashMap<i32, Vec<OptSlotItem>>; 5],
+    all_charas: &[i32],
+    locked_slot: &[[bool; 3]; 5],
+    forced_style: &[[Option<i32>; 3]; 5],
+    support_bonus_pct: f64,
+    prefer_diversity: bool,
+) {
+    let mut used_charas: HashSet<i32> = HashSet::with_capacity(16);
+    for row in grid.iter() {
+        for it in row.iter().flatten() {
+            used_charas.insert(it.chara_id);
+        }
+    }
+
+    let eps = 5.0_f64;
+    let mut buf1 = [OptSlotItem {
+        entity_id: 0,
+        chara_id: 0,
+        style_id: 1,
+        scalar_score: 0.0,
+        summary: SlotRunnerSummary::default(),
+        src_cat: 0,
+        src_style: 1,
+        src_idx: 0,
+    }; 4];
+    let mut buf2 = buf1;
+    let mut buf3 = buf1;
+
+    let mut improved = true;
+    let mut guard = 0;
+    while improved && guard < 45 {
+        improved = false;
+        guard += 1;
+        let cur_total = eval_opt_grid(grid, support_bonus_pct, prefer_diversity);
+
+        // Neighborhood 1: Style / outfit / veteran-variant flip within the same slot
+        let mut best_flip: Option<(usize, usize, OptSlotItem, f64)> = None;
+        let mut best_flip_obj = cur_total + eps;
+        for c in 0..5 {
+            for sl in 0..3 {
+                if locked_slot[c][sl] {
+                    continue;
+                }
+                let Some(orig) = grid[c][sl] else { continue };
+                let Some(list) = cands_by_cat_chara[c].get(&orig.chara_id) else { continue };
+                for &cand in list {
+                    if cand.entity_id == orig.entity_id && cand.style_id == orig.style_id {
+                        continue;
+                    }
+                    if forced_style[c][sl].is_some_and(|fst| cand.style_id != fst) {
+                        continue;
+                    }
+                    grid[c][sl] = Some(cand);
+                    let o = eval_opt_grid(grid, support_bonus_pct, prefer_diversity);
+                    if o > best_flip_obj {
+                        best_flip_obj = o;
+                        best_flip = Some((c, sl, cand, o));
+                    }
+                }
+                grid[c][sl] = Some(orig);
+            }
+        }
+        if let Some((c, sl, cand, _)) = best_flip {
+            grid[c][sl] = Some(cand);
+            improved = true;
+            continue;
+        }
+
+        // Neighborhood 2: Cross-category 2-slot swaps
+        'swap2: for c1 in 0..5 {
+            for s1 in 0..3 {
+                if locked_slot[c1][s1] {
+                    continue;
+                }
+                let Some(orig1) = grid[c1][s1] else { continue };
+                for c2 in (c1 + 1)..5 {
+                    for s2 in 0..3 {
+                        if locked_slot[c2][s2] {
+                            continue;
+                        }
+                        let Some(orig2) = grid[c2][s2] else { continue };
+                        let (Some(l1), Some(l2)) = (
+                            cands_by_cat_chara[c1].get(&orig2.chara_id),
+                            cands_by_cat_chara[c2].get(&orig1.chara_id),
+                        ) else {
+                            continue;
+                        };
+                        let n1 = collect_top_opt_cands(l1, forced_style[c1][s1], 2, &mut buf1);
+                        let n2 = collect_top_opt_cands(l2, forced_style[c2][s2], 2, &mut buf2);
+                        for i1 in 0..n1 {
+                            for i2 in 0..n2 {
+                                grid[c1][s1] = Some(buf1[i1]);
+                                grid[c2][s2] = Some(buf2[i2]);
+                                let nt = eval_opt_grid(grid, support_bonus_pct, prefer_diversity);
+                                if nt > cur_total + eps {
+                                    improved = true;
+                                    break 'swap2;
+                                }
+                            }
+                        }
+                        grid[c1][s1] = Some(orig1);
+                        grid[c2][s2] = Some(orig2);
+                    }
+                }
+            }
+        }
+        if improved {
+            continue;
+        }
+
+        // Neighborhood 3: Bench replacement from unused characters
+        'bench: for &chara_id in all_charas {
+            if used_charas.contains(&chara_id) {
+                continue;
+            }
+            for c in 0..5 {
+                let Some(list) = cands_by_cat_chara[c].get(&chara_id) else { continue };
+                for sl in 0..3 {
+                    if locked_slot[c][sl] {
+                        continue;
+                    }
+                    let Some(orig) = grid[c][sl] else { continue };
+                    let n1 = collect_top_opt_cands(list, forced_style[c][sl], 2, &mut buf1);
+                    for i1 in 0..n1 {
+                        grid[c][sl] = Some(buf1[i1]);
+                        let nt = eval_opt_grid(grid, support_bonus_pct, prefer_diversity);
+                        if nt > cur_total + eps {
+                            used_charas.remove(&orig.chara_id);
+                            used_charas.insert(chara_id);
+                            improved = true;
+                            break 'bench;
+                        }
+                    }
+                    grid[c][sl] = Some(orig);
+                }
+            }
+        }
+        if improved {
+            continue;
+        }
+
+        // Neighborhood 4: 3-way cyclic swaps across distinct categories
+        'swap3: for c1 in 0..5 {
+            for c2 in (c1 + 1)..5 {
+                for c3 in (c2 + 1)..5 {
+                    for s1 in 0..3 {
+                        if locked_slot[c1][s1] { continue; }
+                        let Some(o1) = grid[c1][s1] else { continue };
+                        for s2 in 0..3 {
+                            if locked_slot[c2][s2] { continue; }
+                            let Some(o2) = grid[c2][s2] else { continue };
+                            for s3 in 0..3 {
+                                if locked_slot[c3][s3] { continue; }
+                                let Some(o3) = grid[c3][s3] else { continue };
+
+                                // Cycle A: o1 -> c2, o2 -> c3, o3 -> c1
+                                if let (Some(l1), Some(l2), Some(l3)) = (
+                                    cands_by_cat_chara[c1].get(&o3.chara_id),
+                                    cands_by_cat_chara[c2].get(&o1.chara_id),
+                                    cands_by_cat_chara[c3].get(&o2.chara_id),
+                                ) {
+                                    let n1 = collect_top_opt_cands(l1, forced_style[c1][s1], 1, &mut buf1);
+                                    let n2 = collect_top_opt_cands(l2, forced_style[c2][s2], 1, &mut buf2);
+                                    let n3 = collect_top_opt_cands(l3, forced_style[c3][s3], 1, &mut buf3);
+                                    if n1 > 0 && n2 > 0 && n3 > 0 {
+                                        grid[c1][s1] = Some(buf1[0]);
+                                        grid[c2][s2] = Some(buf2[0]);
+                                        grid[c3][s3] = Some(buf3[0]);
+                                        let nt = eval_opt_grid(grid, support_bonus_pct, prefer_diversity);
+                                        if nt > cur_total + eps {
+                                            improved = true;
+                                            break 'swap3;
+                                        }
+                                        grid[c1][s1] = Some(o1);
+                                        grid[c2][s2] = Some(o2);
+                                        grid[c3][s3] = Some(o3);
+                                    }
+                                }
+
+                                // Cycle B: o1 -> c3, o3 -> c2, o2 -> c1
+                                if let (Some(l1), Some(l2), Some(l3)) = (
+                                    cands_by_cat_chara[c1].get(&o2.chara_id),
+                                    cands_by_cat_chara[c2].get(&o3.chara_id),
+                                    cands_by_cat_chara[c3].get(&o1.chara_id),
+                                ) {
+                                    let n1 = collect_top_opt_cands(l1, forced_style[c1][s1], 1, &mut buf1);
+                                    let n2 = collect_top_opt_cands(l2, forced_style[c2][s2], 1, &mut buf2);
+                                    let n3 = collect_top_opt_cands(l3, forced_style[c3][s3], 1, &mut buf3);
+                                    if n1 > 0 && n2 > 0 && n3 > 0 {
+                                        grid[c1][s1] = Some(buf1[0]);
+                                        grid[c2][s2] = Some(buf2[0]);
+                                        grid[c3][s3] = Some(buf3[0]);
+                                        let nt = eval_opt_grid(grid, support_bonus_pct, prefer_diversity);
+                                        if nt > cur_total + eps {
+                                            improved = true;
+                                            break 'swap3;
+                                        }
+                                        grid[c1][s1] = Some(o1);
+                                        grid[c2][s2] = Some(o2);
+                                        grid[c3][s3] = Some(o3);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn solve_global_assignment(
     pool: &[[Vec<CandidateEval>; 5]; 5],
     pinned: &HashMap<String, i32>,
     style_overrides: &HashMap<String, i32>,
     prefer_diversity: bool,
+    support_bonus_pct: f64,
 ) -> [[Option<CandidateEval>; 3]; 5] {
-    let mut result: [[Option<CandidateEval>; 3]; 5] = Default::default();
+    let mut grid: [[Option<OptSlotItem>; 3]; 5] = Default::default();
     let mut used_charas = HashSet::new();
-    let mut by_card: HashMap<i32, Vec<&CandidateEval>> = HashMap::new();
+    let mut all_chara_set = HashSet::new();
+    let mut cands_by_cat_chara: [HashMap<i32, Vec<OptSlotItem>>; 5] = Default::default();
 
     for c in 0..5 {
         for s in 1..=4 {
-            for ce in &pool[c][s] {
-                by_card.entry(ce.card.card_id).or_default().push(ce);
+            for (idx, ce) in pool[c][s].iter().enumerate() {
+                all_chara_set.insert(ce.card.chara_id);
+                cands_by_cat_chara[c]
+                    .entry(ce.card.chara_id)
+                    .or_default()
+                    .push(OptSlotItem {
+                        entity_id: ce.card.card_id as i64,
+                        chara_id: ce.card.chara_id,
+                        style_id: ce.style_id,
+                        scalar_score: ce.score,
+                        summary: ce.to_slot_summary(),
+                        src_cat: c,
+                        src_style: s,
+                        src_idx: idx,
+                    });
             }
         }
+        for list in cands_by_cat_chara[c].values_mut() {
+            list.sort_by(|a, b| b.scalar_score.total_cmp(&a.scalar_score));
+            list.truncate(4);
+        }
     }
+    let mut all_charas: Vec<i32> = all_chara_set.into_iter().collect();
+    all_charas.sort_unstable();
 
+    let mut locked_slot = [[false; 3]; 5];
+    let mut forced_style: [[Option<i32>; 3]; 5] = [[None; 3]; 5];
     for cat in 0..5 {
         let cat_id = CATEGORY_IDS[cat];
         for sl in 0..3 {
             let key = format!("{}_{}", cat_id, sl);
+            let fst = style_overrides.get(&key).copied().filter(|s| (1..=4).contains(s));
+            forced_style[cat][sl] = fst;
             if let Some(&pin_card_id) = pinned.get(&key) {
-                let forced_st = style_overrides.get(&key).copied().filter(|s| (1..=4).contains(s));
-                let mut best_pin: Option<&CandidateEval> = None;
+                let mut best_pin: Option<OptSlotItem> = None;
                 for s in 1..=4 {
-                    if let Some(fst) = forced_st {
-                        if s != fst {
+                    if let Some(st_id) = fst {
+                        if s != st_id {
                             continue;
                         }
                     }
-                    for ce in &pool[cat][s as usize] {
-                        if ce.card.card_id == pin_card_id && best_pin.is_none_or(|b| ce.score > b.score) {
-                            best_pin = Some(ce);
+                    for (idx, ce) in pool[cat][s as usize].iter().enumerate() {
+                        if ce.card.card_id == pin_card_id && best_pin.is_none_or(|b| ce.score > b.scalar_score) {
+                            best_pin = Some(OptSlotItem {
+                                entity_id: ce.card.card_id as i64,
+                                chara_id: ce.card.chara_id,
+                                style_id: ce.style_id,
+                                scalar_score: ce.score,
+                                summary: ce.to_slot_summary(),
+                                src_cat: cat,
+                                src_style: s as usize,
+                                src_idx: idx,
+                            });
                         }
                     }
                 }
                 if best_pin.is_none() {
                     for s in 1..=4 {
-                        for ce in &pool[cat][s] {
-                            if ce.card.card_id == pin_card_id && best_pin.is_none_or(|b| ce.score > b.score) {
-                                best_pin = Some(ce);
+                        for (idx, ce) in pool[cat][s].iter().enumerate() {
+                            if ce.card.card_id == pin_card_id && best_pin.is_none_or(|b| ce.score > b.scalar_score) {
+                                best_pin = Some(OptSlotItem {
+                                    entity_id: ce.card.card_id as i64,
+                                    chara_id: ce.card.chara_id,
+                                    style_id: ce.style_id,
+                                    scalar_score: ce.score,
+                                    summary: ce.to_slot_summary(),
+                                    src_cat: cat,
+                                    src_style: s,
+                                    src_idx: idx,
+                                });
                             }
                         }
                     }
                 }
                 if let Some(bp) = best_pin {
-                    if !used_charas.contains(&bp.card.chara_id) {
-                        used_charas.insert(bp.card.chara_id);
-                        result[cat][sl] = Some(bp.clone());
+                    if !used_charas.contains(&bp.chara_id) {
+                        used_charas.insert(bp.chara_id);
+                        grid[cat][sl] = Some(bp);
+                        locked_slot[cat][sl] = true;
                     }
                 }
             }
@@ -983,164 +1512,66 @@ fn solve_global_assignment(
     let cat_order = [4, 3, 2, 0, 1];
     for _pass in 0..3 {
         for &cat in &cat_order {
-            let Some(empty_slot) = (0..3).find(|&k| result[cat][k].is_none()) else { continue };
+            let Some(empty_slot) = (0..3).find(|&k| grid[cat][k].is_none()) else { continue };
             let mut used_styles = HashSet::new();
             for k in 0..3 {
-                if let Some(r) = &result[cat][k] {
+                if let Some(r) = &grid[cat][k] {
                     used_styles.insert(r.style_id);
                 }
             }
-            let mut best: Option<&CandidateEval> = None;
+            let mut best: Option<OptSlotItem> = None;
             let mut best_val = f64::NEG_INFINITY;
             for s in 1..=4 {
+                if forced_style[cat][empty_slot].is_some_and(|fst| s != fst) {
+                    continue;
+                }
                 let pen = if prefer_diversity && used_styles.contains(&s) { 1500.0 } else { 0.0 };
-                for ce in &pool[cat][s as usize] {
+                for (idx, ce) in pool[cat][s as usize].iter().enumerate() {
                     if used_charas.contains(&ce.card.chara_id) {
                         continue;
                     }
                     let val = ce.score - pen;
                     if val > best_val {
                         best_val = val;
-                        best = Some(ce);
+                        best = Some(OptSlotItem {
+                            entity_id: ce.card.card_id as i64,
+                            chara_id: ce.card.chara_id,
+                            style_id: ce.style_id,
+                            scalar_score: ce.score,
+                            summary: ce.to_slot_summary(),
+                            src_cat: cat,
+                            src_style: s as usize,
+                            src_idx: idx,
+                        });
                     }
                 }
             }
             if let Some(b) = best {
-                used_charas.insert(b.card.chara_id);
-                result[cat][empty_slot] = Some(b.clone());
+                used_charas.insert(b.chara_id);
+                grid[cat][empty_slot] = Some(b);
             }
         }
     }
 
-    let mut improved = true;
-    let mut guard = 0;
-    while improved && guard < 40 {
-        improved = false;
-        guard += 1;
-        let cur_total = objective(&result, prefer_diversity);
+    optimize_nonlinear_15_slots(
+        &mut grid,
+        &cands_by_cat_chara,
+        &all_charas,
+        &locked_slot,
+        &forced_style,
+        support_bonus_pct,
+        prefer_diversity,
+    );
 
-        for c1 in 0..5 {
-            for s1 in 0..3 {
-                let key1 = format!("{}_{}", CATEGORY_IDS[c1], s1);
-                if pinned.contains_key(&key1) {
-                    continue;
-                }
-                for c2 in c1..5 {
-                    for s2 in 0..3 {
-                        if c1 == c2 && s2 <= s1 {
-                            continue;
-                        }
-                        let key2 = format!("{}_{}", CATEGORY_IDS[c2], s2);
-                        if pinned.contains_key(&key2) {
-                            continue;
-                        }
-                        let (Some(orig1), Some(orig2)) = (result[c1][s1].clone(), result[c2][s2].clone()) else {
-                            continue;
-                        };
-                        let alt1 = find_best_style_for_card_in_cat(pool, orig2.card.card_id, c1, &result[c1], s1, prefer_diversity);
-                        let alt2 = find_best_style_for_card_in_cat(pool, orig1.card.card_id, c2, &result[c2], s2, prefer_diversity);
-                        if let (Some(a1), Some(a2)) = (alt1, alt2) {
-                            result[c1][s1] = Some(a1);
-                            result[c2][s2] = Some(a2);
-                            let new_total = objective(&result, prefer_diversity);
-                            if new_total > cur_total + 1.0 {
-                                improved = true;
-                                break;
-                            } else {
-                                result[c1][s1] = Some(orig1);
-                                result[c2][s2] = Some(orig2);
-                            }
-                        }
-                    }
-                    if improved { break; }
-                }
-                if improved { break; }
-            }
-            if improved { break; }
-        }
-
-        if !improved {
-            for card_cands in by_card.values() {
-                let chara_id = card_cands[0].card.chara_id;
-                if used_charas.contains(&chara_id) {
-                    continue;
-                }
-                for c in 0..5 {
-                    for sl in 0..3 {
-                        let key = format!("{}_{}", CATEGORY_IDS[c], sl);
-                        if pinned.contains_key(&key) {
-                            continue;
-                        }
-                        let Some(orig) = result[c][sl].clone() else { continue };
-                        let Some(cand) = find_best_style_for_card_in_cat(pool, card_cands[0].card.card_id, c, &result[c], sl, prefer_diversity) else {
-                            continue;
-                        };
-                        result[c][sl] = Some(cand);
-                        let nt = objective(&result, prefer_diversity);
-                        if nt > cur_total + 1.0 {
-                            used_charas.remove(&orig.card.chara_id);
-                            used_charas.insert(chara_id);
-                            improved = true;
-                            break;
-                        } else {
-                            result[c][sl] = Some(orig);
-                        }
-                    }
-                    if improved { break; }
-                }
-                if improved { break; }
+    let mut result: [[Option<CandidateEval>; 3]; 5] = Default::default();
+    for c in 0..5 {
+        for sl in 0..3 {
+            if let Some(it) = grid[c][sl] {
+                result[c][sl] = Some(pool[it.src_cat][it.src_style][it.src_idx].clone());
             }
         }
     }
-
     result
-}
-
-fn find_best_style_for_card_in_cat(
-    pool: &[[Vec<CandidateEval>; 5]; 5],
-    card_id: i32,
-    cat: usize,
-    row: &[Option<CandidateEval>; 3],
-    replace_slot: usize,
-    prefer_diversity: bool,
-) -> Option<CandidateEval> {
-    let mut other_styles = HashSet::new();
-    for (k, r) in row.iter().enumerate() {
-        if k != replace_slot {
-            if let Some(ce) = r {
-                other_styles.insert(ce.style_id);
-            }
-        }
-    }
-    let mut best: Option<CandidateEval> = None;
-    let mut best_val = f64::NEG_INFINITY;
-    for s in 1..=4 {
-        let pen = if prefer_diversity && other_styles.contains(&s) { 1500.0 } else { 0.0 };
-        for ce in &pool[cat][s as usize] {
-            if ce.card.card_id == card_id {
-                let v = ce.score - pen;
-                if v > best_val {
-                    best_val = v;
-                    best = Some(ce.clone());
-                }
-            }
-        }
-    }
-    best
-}
-
-fn objective(grid: &[[Option<CandidateEval>; 3]; 5], prefer_diversity: bool) -> f64 {
-    let mut total = 0.0;
-    for row in grid {
-        let mut styles = HashSet::new();
-        for ce in row.iter().flatten() {
-            total += ce.score;
-            if prefer_diversity && !styles.insert(ce.style_id) {
-                total -= 1500.0;
-            }
-        }
-    }
-    total
 }
 
 fn build_current_veterans_team(
@@ -1183,123 +1614,126 @@ fn build_current_veterans_team(
         }
     }
 
-    let mut chosen: [[Option<VetEval<'_>>; 3]; 5] = Default::default();
+    let mut cands_by_cat_chara: [HashMap<i32, Vec<OptSlotItem>>; 5] = Default::default();
+    let mut all_chara_set = HashSet::new();
+    for c in 0..5 {
+        for s in 1..=4 {
+            for (idx, ve) in vpool[c][s].iter().enumerate() {
+                all_chara_set.insert(ve.vet.chara_id);
+                cands_by_cat_chara[c]
+                    .entry(ve.vet.chara_id)
+                    .or_default()
+                    .push(OptSlotItem {
+                        entity_id: ve.vet.trained_chara_id,
+                        chara_id: ve.vet.chara_id,
+                        style_id: ve.style_id,
+                        scalar_score: ve.score,
+                        summary: ve.to_slot_summary(),
+                        src_cat: c,
+                        src_style: s,
+                        src_idx: idx,
+                    });
+            }
+        }
+        // Keep top variants per style + highest rank variant per character so search explores style & Team Rank tradeoffs quickly
+        for list in cands_by_cat_chara[c].values_mut() {
+            list.sort_by(|a, b| b.scalar_score.total_cmp(&a.scalar_score));
+            let mut kept: Vec<OptSlotItem> = Vec::with_capacity(5);
+            let mut seen_style = [false; 5];
+            for &it in list.iter() {
+                let st = (it.style_id as usize).min(4);
+                if !seen_style[st] {
+                    seen_style[st] = true;
+                    kept.push(it);
+                }
+            }
+            if let Some(&best_rank_it) = list.iter().max_by_key(|it| it.summary.rank_score) {
+                if !kept
+                    .iter()
+                    .any(|k| k.entity_id == best_rank_it.entity_id && k.style_id == best_rank_it.style_id)
+                {
+                    kept.push(best_rank_it);
+                }
+            }
+            kept.sort_by(|a, b| b.scalar_score.total_cmp(&a.scalar_score));
+            *list = kept;
+        }
+    }
+    let mut all_charas: Vec<i32> = all_chara_set.into_iter().collect();
+    all_charas.sort_unstable();
+
+    let mut vet_grid: [[Option<OptSlotItem>; 3]; 5] = Default::default();
     let mut used_charas = HashSet::new();
     let order = [4, 3, 2, 0, 1];
     for _pass in 0..3 {
         for &cat in &order {
-            let Some(sl) = (0..3).find(|&k| chosen[cat][k].is_none()) else { continue };
+            let Some(sl) = (0..3).find(|&k| vet_grid[cat][k].is_none()) else { continue };
             let mut used_styles = HashSet::new();
             for k in 0..3 {
-                if let Some(ve) = &chosen[cat][k] {
+                if let Some(ve) = &vet_grid[cat][k] {
                     used_styles.insert(ve.style_id);
                 }
             }
-            let mut best: Option<VetEval<'_>> = None;
+            let mut best: Option<OptSlotItem> = None;
             let mut best_val = f64::NEG_INFINITY;
             for s in 1..=4 {
                 let pen = if used_styles.contains(&s) { 1500.0 } else { 0.0 };
-                for ve in &vpool[cat][s as usize] {
+                for (idx, ve) in vpool[cat][s as usize].iter().enumerate() {
                     if used_charas.contains(&ve.vet.chara_id) {
                         continue;
                     }
                     if ve.score - pen > best_val {
                         best_val = ve.score - pen;
-                        best = Some(ve.clone());
+                        best = Some(OptSlotItem {
+                            entity_id: ve.vet.trained_chara_id,
+                            chara_id: ve.vet.chara_id,
+                            style_id: ve.style_id,
+                            scalar_score: ve.score,
+                            summary: ve.to_slot_summary(),
+                            src_cat: cat,
+                            src_style: s as usize,
+                            src_idx: idx,
+                        });
                     }
                 }
             }
             if let Some(b) = best {
-                used_charas.insert(b.vet.chara_id);
-                chosen[cat][sl] = Some(b);
+                used_charas.insert(b.chara_id);
+                vet_grid[cat][sl] = Some(b);
             }
         }
     }
 
-    let mut by_vet_chara: HashMap<i32, i64> = HashMap::new();
-    for v in &account.veterans {
-        by_vet_chara.entry(v.chara_id).or_insert(v.trained_chara_id);
-    }
-    let mut improved = true;
-    let mut guard = 0;
-    while improved && guard < 30 {
-        improved = false;
-        guard += 1;
-        let cur_total = vet_objective(&chosen);
-        for c1 in 0..5 {
-            for s1 in 0..3 {
-                for c2 in c1..5 {
-                    for s2 in 0..3 {
-                        if c1 == c2 && s2 <= s1 {
-                            continue;
-                        }
-                        let (Some(orig1), Some(orig2)) = (chosen[c1][s1].clone(), chosen[c2][s2].clone()) else {
-                            continue;
-                        };
-                        let alt1 = find_best_vet_in_cat(&vpool, orig2.vet.chara_id, c1, &chosen[c1], s1);
-                        let alt2 = find_best_vet_in_cat(&vpool, orig1.vet.chara_id, c2, &chosen[c2], s2);
-                        if let (Some(a1), Some(a2)) = (alt1, alt2) {
-                            chosen[c1][s1] = Some(a1);
-                            chosen[c2][s2] = Some(a2);
-                            if vet_objective(&chosen) > cur_total + 1.0 {
-                                improved = true;
-                                break;
-                            } else {
-                                chosen[c1][s1] = Some(orig1);
-                                chosen[c2][s2] = Some(orig2);
-                            }
-                        }
-                    }
-                    if improved { break; }
-                }
-                if improved { break; }
-            }
-            if improved { break; }
-        }
-        if !improved {
-            for &chara_id in by_vet_chara.keys() {
-                if used_charas.contains(&chara_id) {
-                    continue;
-                }
-                for c in 0..5 {
-                    for sl in 0..3 {
-                        let Some(orig) = chosen[c][sl].clone() else { continue };
-                        let Some(cand) = find_best_vet_in_cat(&vpool, chara_id, c, &chosen[c], sl) else {
-                            continue;
-                        };
-                        chosen[c][sl] = Some(cand);
-                        if vet_objective(&chosen) > cur_total + 1.0 {
-                            used_charas.remove(&orig.vet.chara_id);
-                            used_charas.insert(chara_id);
-                            improved = true;
-                            break;
-                        } else {
-                            chosen[c][sl] = Some(orig);
-                        }
-                    }
-                    if improved { break; }
-                }
-                if improved { break; }
-            }
-        }
-    }
+    let no_lock = [[false; 3]; 5];
+    let no_force: [[Option<i32>; 3]; 5] = [[None; 3]; 5];
+    optimize_nonlinear_15_slots(
+        &mut vet_grid,
+        &cands_by_cat_chara,
+        &all_charas,
+        &no_lock,
+        &no_force,
+        support_bonus_pct,
+        true,
+    );
 
-    let current_team_rating: i32 = chosen.iter().flatten().flatten().map(|ve| ve.vet.rank_score).sum();
-    let cur_opp_avg = compute_opponent_bonus_pct_scaled(current_team_rating, AVG_OPPONENT_RATING_FACTOR);
-    let cur_opp_hi = compute_opponent_bonus_pct_scaled(current_team_rating, TOP_OPPONENT_RATING_FACTOR);
+    let mut chosen: [[Option<VetEval<'_>>; 3]; 5] = Default::default();
+    for c in 0..5 {
+        for sl in 0..3 {
+            if let Some(it) = vet_grid[c][sl] {
+                chosen[c][sl] = Some(vpool[it.src_cat][it.src_style][it.src_idx].clone());
+            }
+        }
+    }
 
     struct VetCatTmp {
         entries: Vec<CurrentRunnerEntry>,
-        strengths: Vec<f64>,
-        dist_apts: Vec<i32>,
         st_apts: Vec<i32>,
         concs: Vec<bool>,
         clashes: Vec<bool>,
     }
 
+    let mut vet_grid_final: [[Option<SlotRunnerSummary>; 3]; 5] = [[None; 3]; 5];
     let mut raw_cats: Vec<VetCatTmp> = Vec::with_capacity(5);
-    let mut outcomes: Vec<crate::score_engine::CategoryRaceOutcome> = Vec::with_capacity(5);
-    let mut p_wins: Vec<f64> = Vec::with_capacity(5);
 
     for cat in 0..5 {
         let mut style_counts: HashMap<i32, i32> = HashMap::new();
@@ -1308,7 +1742,7 @@ fn build_current_veterans_team(
                 *style_counts.entry(ve.style_id).or_insert(0) += 1;
             }
         }
-        let mut items: Vec<(CurrentRunnerEntry, f64, i32, i32, bool, bool)> = Vec::new();
+        let mut items: Vec<(CurrentRunnerEntry, SlotRunnerSummary, i32, bool, bool)> = Vec::new();
         for sl in 0..3 {
             let Some(ve) = &chosen[cat][sl] else { continue };
             let v = ve.vet;
@@ -1328,6 +1762,7 @@ fn build_current_veterans_team(
             let has_clash = style_counts.get(&ve.style_id).copied().unwrap_or(0) > 1;
             let final_ve = score_veteran(master, v, cat, ve.style_id, surf, dist, st_apt, has_clash, false, search_mult);
             let (skill_details, dead_skill_count) = build_veteran_skill_details(master, v, cat, ve.style_id);
+            let summary = final_ve.to_slot_summary();
             let entry = CurrentRunnerEntry {
                 category_index: cat,
                 category_name: i18n::category_name(cat),
@@ -1354,42 +1789,34 @@ fn build_current_veterans_team(
                 warnings: final_ve.warnings,
                 ..Default::default()
             };
-            items.push((entry, final_ve.race_strength, dist, st_apt, final_ve.has_concentration, has_clash));
+            items.push((entry, summary, st_apt, final_ve.has_concentration, has_clash));
         }
         items.sort_by(|a, b| b.0.estimated_tt_score.total_cmp(&a.0.estimated_tt_score));
 
         let mut tmp = VetCatTmp {
             entries: Vec::with_capacity(3),
-            strengths: Vec::with_capacity(3),
-            dist_apts: Vec::with_capacity(3),
             st_apts: Vec::with_capacity(3),
             concs: Vec::with_capacity(3),
             clashes: Vec::with_capacity(3),
         };
-        for (idx, (mut e, rs, d_apt, s_apt, has_c, has_cl)) in items.into_iter().enumerate() {
+        for (idx, (mut e, sum, s_apt, has_c, has_cl)) in items.into_iter().enumerate() {
             e.slot_index = idx;
             e.slot_key = format!("{}_{}", CATEGORY_IDS[cat], idx);
             e.is_ace = idx == 0;
+            if idx < 3 {
+                vet_grid_final[cat][idx] = Some(sum);
+            }
             tmp.entries.push(e);
-            tmp.strengths.push(rs);
-            tmp.dist_apts.push(d_apt);
             tmp.st_apts.push(s_apt);
             tmp.concs.push(has_c);
             tmp.clashes.push(has_cl);
         }
-        let out = score_category_race(
-            &tmp.strengths,
-            &tmp.dist_apts,
-            (current_team_rating as f64 * AVG_OPPONENT_RATING_FACTOR).round() as i32,
-        );
-        p_wins.push(out.p_win);
-        outcomes.push(out);
         raw_cats.push(tmp);
     }
 
-    let avg_streak = expected_streak_bonus_pct(&p_wins);
-    let mult_avg = compute_total_team_multiplier(support_bonus_pct, cur_opp_avg, avg_streak);
-    let mult_hi = compute_total_team_multiplier(support_bonus_pct, cur_opp_hi, DEFAULT_WIN_STREAK_PCT);
+    let vet_peak = evaluate_team_15_weekly_peak(&vet_grid_final, support_bonus_pct, true, true);
+    let cur_opp_hi = vet_peak.opp_bonus_pct;
+    let mult_hi = vet_peak.team_multiplier;
 
     let mut grand_hi = 0.0;
     let mut grand_avg = 0.0;
@@ -1397,14 +1824,14 @@ fn build_current_veterans_team(
 
     for cat in 0..5 {
         let mut list = std::mem::take(&mut raw_cats[cat].entries);
-        let outcome = &outcomes[cat];
+        let outcome = &vet_peak.outcomes[cat];
         let mut cat_avg_sum = 0.0;
         let mut cat_hi_sum = 0.0;
 
         for (i, e) in list.iter_mut().enumerate() {
             apply_race_outcome_to_breakdown(
                 &mut e.score_breakdown,
-                outcome.runner_placement_pts[i],
+                outcome.runner_placement_pts[i] + outcome.runner_win_margin_pts[i],
                 outcome.runner_std_time_pts[i],
                 e.wiz,
                 e.speed,
@@ -1412,16 +1839,16 @@ fn build_current_veterans_team(
                 raw_cats[cat].concs[i],
                 raw_cats[cat].clashes[i],
                 e.is_ace,
-                mult_avg,
+                mult_hi,
             );
-            let avg_runner = e.score_breakdown.multiplied_total_pts;
-            let hi_mult = compute_additive_multiplier(mult_hi, e.is_ace);
-            let hi_runner = (e.score_breakdown.base_total_pts * HIGHROLL_BASE_FACTOR * hi_mult).round();
+            let avg_runner = vet_peak.runner_avg[cat][i].round();
+            let hi_runner = vet_peak.runner_peak[cat][i].round();
+            let sig_r = vet_peak.runner_sigma[cat][i];
 
             e.score_breakdown.support_bonus_pct_real = support_bonus_pct;
             e.score_breakdown.multiplied_total_pts = hi_runner;
-            e.score_breakdown.score_range_low = (avg_runner * 0.88).round();
-            e.score_breakdown.score_range_high = (hi_runner * 1.06).round();
+            e.score_breakdown.score_range_low = (avg_runner - 1.0 * sig_r).max(0.0).round();
+            e.score_breakdown.score_range_high = (hi_runner + 0.75 * sig_r).round();
             e.estimated_tt_score = hi_runner;
 
             total_base_score += e.score_breakdown.base_total_pts + e.score_breakdown.ace_bonus_pts;
@@ -1429,13 +1856,8 @@ fn build_current_veterans_team(
             cat_hi_sum += hi_runner;
         }
 
-        let p_match_share = 2000.0 * outcome.p_win * (1.0 + cur_opp_avg / 100.0);
-        let avg_sweep_pts = outcome.sweep_bonus_base * mult_avg;
-        let hi_sweep_pts = (outcome.sweep_bonus_base * 1.25).min(5000.0) * mult_hi;
-        let hi_match_share = 2000.0 * (1.0 + cur_opp_hi / 100.0);
-
-        let cat_avg = (cat_avg_sum + avg_sweep_pts + p_match_share).round();
-        let cat_bonus_hi = (hi_sweep_pts + hi_match_share).round();
+        let cat_avg = (cat_avg_sum + vet_peak.cat_bonus_avg[cat]).round();
+        let cat_bonus_hi = vet_peak.cat_bonus_peak[cat].round();
         let cat_hi = (cat_hi_sum + cat_bonus_hi).round();
 
         total_base_score += outcome.sweep_bonus_base + 2000.0;
@@ -1454,7 +1876,7 @@ fn build_current_veterans_team(
         });
     }
     ct.total_score = grand_hi.round();
-    (ct, total_base_score, grand_avg.round(), current_team_rating, cur_opp_hi, mult_hi)
+    (ct, total_base_score, grand_avg.round(), vet_peak.team_rating, cur_opp_hi, mult_hi)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1473,7 +1895,7 @@ fn score_veteran<'a>(
     let mut warns = Vec::new();
     let mut evals = Vec::new();
     let mut has_conc = false;
-    let mut rec_red = 0.0;
+    let mut rec_hp_pct = 0.0;
     let mut race_perf = 0.0;
 
     for &sk_id in &v.skill_ids {
@@ -1485,18 +1907,27 @@ fn score_veteran<'a>(
         if se.is_compatible {
             race_perf += se.race_perf_bonus * se.effective_proc_prob;
             if se.is_recovery {
-                rec_red += (if se.is_gold_or_evolved { 175.0 } else { 65.0 }) * se.effective_proc_prob;
+                let hp = if se.recovery_hp_pct > 0.0 {
+                    se.recovery_hp_pct
+                } else if se.is_gold_or_evolved {
+                    0.055
+                } else {
+                    0.015
+                };
+                rec_hp_pct += hp * se.effective_proc_prob;
             }
         }
         evals.push(se);
     }
 
+    let vet_dist_s_prob = if dist >= 8 { 1.0 } else { 0.0 };
+    let pool = &master.track_pools[cat.min(4)];
     let bd = compute_runner_score(
-        cat, style_id, surf, dist, st_apt, v.speed, v.stamina, v.power, v.guts, v.wiz, &evals, has_conc, has_clash, is_ace,
+        pool, cat, style_id, surf, dist, vet_dist_s_prob, st_apt, v.speed, v.stamina, v.power, v.guts, v.wiz, &evals, has_conc, has_clash, is_ace,
         team_multiplier, 0.0, 0.0,
     );
     let race_strength = compute_runner_race_strength(
-        cat, surf, dist, st_apt, v.speed, v.stamina, v.power, v.guts, v.wiz, rec_red, race_perf,
+        pool, cat, style_id, surf, dist, vet_dist_s_prob, st_apt, v.speed, v.stamina, v.power, v.guts, v.wiz, rec_hp_pct, race_perf,
     );
 
     if cat == 3 && v.stamina < 800 { warns.push(i18n::t("opt.vet_warn_long_sta")); }
@@ -1518,6 +1949,10 @@ fn score_veteran<'a>(
         breakdown: bd,
         has_concentration: has_conc,
         race_strength,
+        surf_apt: surf,
+        dist_apt: dist,
+        st_apt,
+        skill_var: compute_skill_activation_variance(&evals),
         warnings: warns.join("; "),
     }
 }
@@ -1597,14 +2032,14 @@ fn build_recommended_skills_for_card(
     if let Some(mc) = mc_opt {
         if mc.unique_skill_id > 0 {
             let src = i18n::t("opt.skill_src_own_unique");
-            add_skill_item(master, &mut result, &mut seen_ids, mc.unique_skill_id, "rainbow", &src, false, cat, style_id, wit, rarity, u_lv, true, true);
+            add_skill_item(master, &mut result, &mut seen_ids, mc.unique_skill_id, "rainbow", &src, false, cat, style_id, wit, rarity, u_lv, true, true, 2);
         }
     }
     if let Some(p1) = &parents.parent_1 {
         if let Some(p1_card) = master.cards.get(&p1.card_id) {
             if p1_card.unique_skill_id > 0 {
                 let src = i18n::t("opt.skill_src_p1_unique");
-                add_skill_item(master, &mut result, &mut seen_ids, p1_card.unique_skill_id, "rainbow", &src, false, cat, style_id, wit, rarity, 1, false, false);
+                add_skill_item(master, &mut result, &mut seen_ids, p1_card.unique_skill_id, "rainbow", &src, false, cat, style_id, wit, rarity, 1, false, false, 3);
             }
         }
     }
@@ -1612,7 +2047,7 @@ fn build_recommended_skills_for_card(
         if let Some(p2_card) = master.cards.get(&p2.main_card_id) {
             if p2_card.unique_skill_id > 0 {
                 let src = i18n::t("opt.skill_src_p2_unique");
-                add_skill_item(master, &mut result, &mut seen_ids, p2_card.unique_skill_id, "rainbow", &src, false, cat, style_id, wit, rarity, 1, false, false);
+                add_skill_item(master, &mut result, &mut seen_ids, p2_card.unique_skill_id, "rainbow", &src, false, cat, style_id, wit, rarity, 1, false, false, 3);
             }
         }
     }
@@ -1623,7 +2058,7 @@ fn build_recommended_skills_for_card(
             let locked = ev.need_rank > talent_level;
             let before = result.len();
             let src = i18n::tf("opt.skill_src_evo", &[&ev.need_rank.to_string()]);
-            add_skill_item(master, &mut result, &mut seen_ids, ev.skill_id, "pink", &src, locked, cat, style_id, wit, rarity, 1, false, false);
+            add_skill_item(master, &mut result, &mut seen_ids, ev.skill_id, "pink", &src, locked, cat, style_id, wit, rarity, 1, false, false, 2);
             if result.len() > before && !locked {
                 evolved_ranks.insert(ev.need_rank);
             }
@@ -1642,7 +2077,7 @@ fn build_recommended_skills_for_card(
             let locked = aw.need_rank > talent_level;
             let dest = if is_gold { &mut gold_pool } else { &mut white_pool };
             let src = i18n::tf("opt.skill_src_awake", &[&aw.need_rank.to_string()]);
-            add_skill_item(master, dest, &mut seen_ids, aw.skill_id, if is_gold { "gold" } else { "white" }, &src, locked, cat, style_id, wit, rarity, 1, false, false);
+            add_skill_item(master, dest, &mut seen_ids, aw.skill_id, if is_gold { "gold" } else { "white" }, &src, locked, cat, style_id, wit, rarity, 1, false, false, 2);
         }
     }
 
@@ -1667,13 +2102,14 @@ fn build_recommended_skills_for_card(
                 1,
                 false,
                 false,
+                1,
             );
         }
         for &sk_id in &msc.hint_skill_ids {
             let is_gold = master.skills.get(&sk_id).is_some_and(|s| s.rarity == 2);
             let dest = if is_gold { &mut gold_pool } else { &mut white_pool };
             let src = i18n::tf("opt.skill_src_hint", &[&short_card_name(&dc.name)]);
-            add_skill_item(master, dest, &mut seen_ids, sk_id, if is_gold { "gold" } else { "white" }, &src, false, cat, style_id, wit, rarity, 1, false, false);
+            add_skill_item(master, dest, &mut seen_ids, sk_id, if is_gold { "gold" } else { "white" }, &src, false, cat, style_id, wit, rarity, 1, false, false, 0);
         }
     }
 
@@ -1698,52 +2134,6 @@ fn build_recommended_skills_for_card(
     result
 }
 
-fn find_best_vet_in_cat<'a>(
-    vpool: &[[Vec<VetEval<'a>>; 5]; 5],
-    chara_id: i32,
-    cat: usize,
-    row: &[Option<VetEval<'a>>; 3],
-    replace_slot: usize,
-) -> Option<VetEval<'a>> {
-    let mut other_styles = HashSet::new();
-    for (k, r) in row.iter().enumerate() {
-        if k != replace_slot {
-            if let Some(ve) = r {
-                other_styles.insert(ve.style_id);
-            }
-        }
-    }
-    let mut best: Option<VetEval<'a>> = None;
-    let mut best_val = f64::NEG_INFINITY;
-    for s in 1..=4 {
-        let pen = if other_styles.contains(&s) { 1500.0 } else { 0.0 };
-        for ve in &vpool[cat][s as usize] {
-            if ve.vet.chara_id == chara_id {
-                let v = ve.score - pen;
-                if v > best_val {
-                    best_val = v;
-                    best = Some(ve.clone());
-                }
-            }
-        }
-    }
-    best
-}
-
-fn vet_objective(grid: &[[Option<VetEval<'_>>; 3]; 5]) -> f64 {
-    let mut total = 0.0;
-    for row in grid {
-        let mut styles = HashSet::new();
-        for ve in row.iter().flatten() {
-            total += ve.score;
-            if !styles.insert(ve.style_id) {
-                total -= 1500.0;
-            }
-        }
-    }
-    total
-}
-
 #[allow(clippy::too_many_arguments)]
 fn add_skill_item(
     master: &MasterData,
@@ -1760,6 +2150,7 @@ fn add_skill_item(
     skill_lv: i32,
     force_include: bool,
     is_own_unique: bool,
+    source_kind: u8,
 ) {
     if skill_id <= 0 || seen_ids.contains(&skill_id) {
         return;
@@ -1778,6 +2169,7 @@ fn add_skill_item(
         source: source.to_string(),
         is_locked,
         is_own_unique,
+        source_kind,
         reliability_pct: (ev.reliability * 100.0).round() as i32,
         expected_tt_score: ev.expected_tt_score.round() as i32,
         ..Default::default()
@@ -1824,24 +2216,6 @@ fn build_locked_awakening_items(
     list
 }
 
-fn average_hint_discount_factor(deck: &SupportDeckPlan) -> f64 {
-    if deck.cards.is_empty() {
-        return 0.85;
-    }
-    let avg_hint: f64 = deck.cards.iter().map(|c| c.hint_levels as f64).sum::<f64>() / (deck.cards.len() as f64);
-    if avg_hint >= 4.0 {
-        0.70
-    } else if avg_hint >= 3.0 {
-        0.74
-    } else if avg_hint >= 2.0 {
-        0.78
-    } else if avg_hint >= 1.0 {
-        0.84
-    } else {
-        0.90
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn evaluate_sp_budgeted_skills(
     master: &MasterData,
@@ -1850,79 +2224,126 @@ fn evaluate_sp_budgeted_skills(
     deck: &SupportDeckPlan,
     cat: usize,
     style_id: i32,
-    wit: i32,
+    proj_stats: &HashMap<String, i32>,
     chara_rarity: i32,
 ) -> Vec<SkillEvaluation> {
-    let mut evals = Vec::new();
-    let mut used_groups: HashSet<i32> = HashSet::new();
-    let mut spent_sp = 0;
-    let hint_discount = average_hint_discount_factor(deck);
+    let spd = proj_stats.get("Speed").copied().unwrap_or(1200);
+    let sta = proj_stats.get("Stamina").copied().unwrap_or(700);
+    let gut = proj_stats.get("Guts").copied().unwrap_or(600);
+    let wit = proj_stats.get("Wit").copied().unwrap_or(900);
 
-    struct Cand {
-        item_idx: usize,
-        ev: SkillEvaluation,
-        eff_cost: i32,
-        eff_density: f64,
+    let pool = &master.track_pools[cat.min(4)];
+    let (_, unrecovered_deficit) = compute_course_pool_stamina_survival(pool, cat, style_id, 7, 0.35, spd, sta, gut, wit, 0.0);
+
+    let deck_meta: Vec<(i32, f64, f64)> = deck
+        .cards
+        .iter()
+        .map(|c| {
+            let hf = if c.hint_freq > 0 {
+                c.hint_freq as f64
+            } else {
+                master
+                    .support_cards
+                    .get(&c.support_card_id)
+                    .map(|m| compute_support_effects(m, c.level).hint_freq)
+                    .unwrap_or(0.0)
+            };
+            (c.support_card_id, c.hint_levels as f64, hf)
+        })
+        .collect();
+
+    // Realistic career hint availability: deterministically unlock support hint skills (`source_kind == 0`)
+    // proportional to each card's Poisson drop probability (prevents cherry-picking 100% of hints).
+    let mut hint_pool: Vec<&RecommendedSkillItem> = rec_skills
+        .iter()
+        .filter(|sk| !sk.is_locked && sk.source_kind == 0)
+        .collect();
+    hint_pool.sort_by_key(|sk| sk.skill_id);
+    let mut allowed_hint_ids: HashSet<i32> = HashSet::with_capacity(hint_pool.len());
+    let mut hint_acc = 0.35_f64;
+    for sk in hint_pool {
+        let p_hit = deck_hint_availability_prob(master, sk.skill_id, &deck_meta);
+        hint_acc += p_hit;
+        if hint_acc >= 1.0 {
+            hint_acc -= 1.0;
+            allowed_hint_ids.insert(sk.skill_id);
+        }
     }
-    let mut candidates: Vec<Cand> = Vec::new();
 
-    for (idx, sk) in rec_skills.iter().enumerate() {
+    let mut seen_skill_ids: HashSet<i32> = HashSet::new();
+    let mut mckp_cands: Vec<MckpCandidate> = Vec::with_capacity(rec_skills.len() + 8);
+
+    for sk in rec_skills {
         if sk.is_locked {
+            continue;
+        }
+        if sk.source_kind == 0 && !allowed_hint_ids.contains(&sk.skill_id) {
             continue;
         }
         let lv = if sk.is_own_unique { chara_rarity.max(3) } else { 1 };
         let ev = evaluate_skill(master, sk.skill_id, cat, style_id, wit, chara_rarity, lv);
-        if !ev.is_compatible {
+        if !ev.is_compatible || (!sk.is_own_unique && ev.is_sp_trap) {
             continue;
         }
-        if sk.is_own_unique {
-            if sk.group_id > 0 {
-                used_groups.insert(sk.group_id);
-            }
-            evals.push(ev);
+        if !seen_skill_ids.insert(sk.skill_id) {
             continue;
         }
-        if ev.is_sp_trap {
-            continue;
-        }
-        let raw_sp = if ev.total_sp_cost > 0 {
-            ev.total_sp_cost as f64
-        } else if ev.is_gold_or_evolved {
-            340.0
+
+        let eff_sp_cost = expected_skill_sp_cost(
+            master,
+            &ev,
+            sk.source_kind == 1,
+            sk.source_kind == 2,
+            sk.source_kind == 3,
+            &deck_meta,
+        );
+        let rec_bonus = if ev.is_recovery && unrecovered_deficit > 0.01 {
+            let cov = ((ev.recovery_hp_pct * ev.effective_proc_prob) / unrecovered_deficit).min(1.0);
+            cov * unrecovered_deficit * 3200.0
         } else {
-            160.0
+            0.0
         };
-        let disc = if sk.color_tier == "pink" { 0.85 } else { hint_discount };
-        let eff_cost = (raw_sp * disc).round().max(50.0) as i32;
-        let rec_prio = if ev.is_recovery && cat >= 2 { 1.15 } else { 1.0 };
-        let eff_density = (ev.expected_tt_score * 100.0 / (eff_cost as f64)) * rec_prio;
-        candidates.push(Cand {
-            item_idx: idx,
-            ev,
-            eff_cost,
-            eff_density,
+        let value = ev.base_trigger_pts * ev.effective_proc_prob
+            + ev.race_perf_bonus * ev.effective_proc_prob * 0.28
+            + rec_bonus;
+        mckp_cands.push(MckpCandidate {
+            ev: ev.clone(),
+            group_id: ev.group_id,
+            eff_sp_cost,
+            value,
         });
+
+        // Also offer the White prerequisite as a cheaper alternative inside the same MCKP group
+        if !ev.is_native_unique && ev.is_gold_or_evolved {
+            let lookup_id = master.evolved_base_gold_id.get(&sk.skill_id).copied().unwrap_or(sk.skill_id);
+            let prereq_id = master.skills.get(&lookup_id).map(|s| s.prereq_skill_id).unwrap_or(0);
+            if prereq_id > 0 && seen_skill_ids.insert(prereq_id) {
+                let p_ev = evaluate_skill(master, prereq_id, cat, style_id, wit, chara_rarity, 1);
+                if p_ev.is_compatible && !p_ev.is_sp_trap {
+                    let p_cost = expected_skill_sp_cost(master, &p_ev, false, sk.source_kind == 2, false, &deck_meta);
+                    let p_rec = if p_ev.is_recovery && unrecovered_deficit > 0.01 {
+                        let cov = ((p_ev.recovery_hp_pct * p_ev.effective_proc_prob) / unrecovered_deficit).min(1.0);
+                        cov * unrecovered_deficit * 3200.0
+                    } else {
+                        0.0
+                    };
+                    let p_val = p_ev.base_trigger_pts * p_ev.effective_proc_prob
+                        + p_ev.race_perf_bonus * p_ev.effective_proc_prob * 0.28
+                        + p_rec;
+                    mckp_cands.push(MckpCandidate {
+                        ev: p_ev.clone(),
+                        group_id: p_ev.group_id,
+                        eff_sp_cost: p_cost,
+                        value: p_val,
+                    });
+                }
+            }
+        }
     }
 
-    candidates.sort_by(|a, b| b.eff_density.total_cmp(&a.eff_density));
-
-    // Real career runs lose ~22% SP to prerequisite skills, event variance, or unhinted filler
-    let usable_sp = ((sp_budget as f64) * 0.78).round() as i32;
-    for c in candidates {
-        let sk = &rec_skills[c.item_idx];
-        if sk.group_id > 0 && used_groups.contains(&sk.group_id) {
-            continue;
-        }
-        if spent_sp + c.eff_cost > usable_sp {
-            continue;
-        }
-        spent_sp += c.eff_cost;
-        if sk.group_id > 0 {
-            used_groups.insert(sk.group_id);
-        }
-        evals.push(c.ev);
-    }
-    evals
+    // ~20% SP reserved for unhinted filler or event misses; per-skill hint dilution handles card-specific discounts
+    let usable_sp = ((sp_budget as f64) * 0.80).round() as i32;
+    solve_mckp_skills(master, &mckp_cands, usable_sp, 10)
 }
 
 fn has_concentration_skill(evals: &[SkillEvaluation]) -> bool {
@@ -2431,7 +2852,22 @@ pub fn simulate_what_if_build(
     mod_deck.borrow_card = deck_cards.iter().find(|c| c.is_borrow).cloned();
 
     let blues = parse_blue_sparks(run.parents.parent_1.as_ref(), run.parents.selected_rental_parent_2.as_ref(), cat);
-    let sim = simulate_career(&sim_cards, mc, run.rarity, blues, cat, scen, rec_hint_power);
+    let pool = &master.track_pools[cat.min(4)];
+    let target_spd = scen.map(|s| s.cap_speed).unwrap_or(1500);
+    let target_sta = Some(estimate_pool_required_stamina(
+        pool,
+        cat,
+        eff_style,
+        target_spd,
+        620,
+        if cat >= 2 { 0.055 } else { 0.0 },
+    ));
+    let (p_dist_s, comb_aff) = if let Some(m) = mc {
+        estimate_parent_pair_dist_s_prob(m, &run.parents, cat)
+    } else {
+        (0.35, 135)
+    };
+    let sim = simulate_career_mc(&sim_cards, mc, run.rarity, blues, cat, scen, rec_hint_power, target_sta, comb_aff, 48);
 
     let mut stats = HashMap::new();
     let names = ["Speed", "Stamina", "Power", "Guts", "Wit"];
@@ -2454,7 +2890,7 @@ pub fn simulate_what_if_build(
         eff_style,
         proj_wit,
     );
-    let eval_list = evaluate_sp_budgeted_skills(master, &rec_skills, sim.sp_budget, &mod_deck, cat, eff_style, proj_wit, run.rarity);
+    let eval_list = evaluate_sp_budgeted_skills(master, &rec_skills, sim.sp_budget, &mod_deck, cat, eff_style, &stats, run.rarity);
     let has_conc = has_concentration_skill(&eval_list);
 
     let base_surf = mc.map(|m| m.get_surface_aptitude(cat)).unwrap_or(7).max(7);
@@ -2462,10 +2898,12 @@ pub fn simulate_what_if_build(
     let base_st = mc.map(|m| m.get_style_aptitude(eff_style)).unwrap_or(7).max(7);
 
     let bd = compute_runner_score(
+        pool,
         cat,
         eff_style,
         base_surf,
         base_dist,
+        p_dist_s,
         base_st,
         sim.stats[0],
         sim.stats[1],
@@ -2481,8 +2919,26 @@ pub fn simulate_what_if_build(
         0.0,
     );
     let mult = compute_additive_multiplier(base_team_mult, run.is_ace);
-    let hi_tt = (bd.base_total_pts * HIGHROLL_BASE_FACTOR * mult).round();
-    let rank_score = estimate_runner_rank_score(master, &stats, &eval_list, run.rarity, run.rarity.max(3));
+    let skill_var = compute_skill_activation_variance(&eval_list);
+    let (_, _, non_sk_var) = compute_positioning_and_start_stats(
+        proj_wit,
+        sim.stats[0],
+        base_st,
+        has_conc,
+        run.score_breakdown.has_style_clash,
+    );
+    let pl_var_approx = 4_000_000.0 * mult * mult;
+    let cov_race = pl_var_approx * 0.80 + (skill_var + non_sk_var) * mult * mult;
+    let sigma_ref = 33_000.0_f64;
+    let avg_tt = bd.multiplied_total_pts;
+    let hi_tt = (avg_tt + WEEKLY_HIGH_SCORE_Z * (cov_race / sigma_ref + avg_tt * 0.022)).round();
+    let rank_score = estimate_runner_rank_score(
+        master,
+        &stats,
+        &eval_list,
+        run.rarity,
+        if run.rarity >= 3 { 6 } else { 5 },
+    );
 
     WhatIfBuildResult {
         style_id: eff_style,
@@ -2653,11 +3109,69 @@ mod tests {
             ..Default::default()
         }];
 
+        let res_base = simulate_what_if_build(&master, &acc, &run, Some(2), &HashMap::new(), 2.0);
         let mut swaps = HashMap::new();
         swaps.insert(0, (30910, false));
         let res = simulate_what_if_build(&master, &acc, &run, Some(2), &swaps, 2.0);
         assert_eq!(res.style_id, 2);
         assert_eq!(res.deck_cards[0].support_card_id, 30910);
-        assert!(res.stats["Speed"] > 900);
+        assert!(res.stats["Speed"] > res_base.stats["Speed"] + 80, "strong={} base={}", res.stats["Speed"], res_base.stats["Speed"]);
+    }
+
+    #[test]
+    fn nonlinear_15_slot_optimizer_resolves_clash_and_respects_pins() {
+        let mut pool: [[Vec<CandidateEval>; 5]; 5] = Default::default();
+        for chara_idx in 0..16_i32 {
+            let cid = 1001 + chara_idx;
+            let card_id = cid * 100 + 1;
+            let oc = OwnedCard {
+                card_id,
+                chara_id: cid,
+                name: format!("Uma {}", cid),
+                chara_name: format!("Uma {}", cid),
+                rarity: 3,
+                talent_level: 5,
+                ..Default::default()
+            };
+            for cat in 0..5 {
+                for &st in &STYLE_IDS {
+                    // Make style 1 artificially slightly higher scalar score in Sprint (cat 0) so greedy clashes on style 1,
+                    // while style 2 has equal race_strength & rank so nonlinear Good Positioning bonus favors flipping to unique styles!
+                    let bonus = if cat == 0 && st == 1 { 50.0 } else { 0.0 };
+                    pool[cat][st as usize].push(CandidateEval {
+                        card: oc.clone(),
+                        category_index: cat,
+                        style_id: st,
+                        score: 24_000.0 + bonus - (chara_idx as f64) * 5.0,
+                        race_strength: 3700.0,
+                        projected_rank_score: 21_500,
+                        surf_apt: 7,
+                        dist_apt: 7,
+                        dist_s_prob: 0.35,
+                        st_apt: 7,
+                        proj_spd: 1450,
+                        proj_wit: 1100,
+                        skill_pts: 12_000.0,
+                        skill_var: 1_500_000.0,
+                        has_concentration: true,
+                        inheritance_tax: 0.0,
+                        unique_name: "U".into(),
+                        awakening_notes: Vec::new(),
+                    });
+                }
+            }
+        }
+
+        let mut pinned = HashMap::new();
+        pinned.insert("sprint_0".to_string(), 1005 * 100 + 1);
+        let assigned = solve_global_assignment(&pool, &pinned, &HashMap::new(), true, 21.44);
+
+        assert_eq!(assigned[0][0].as_ref().unwrap().card.card_id, 1005 * 100 + 1);
+        // No style clashes in Sprint (all 3 styles distinct)
+        let sprint_styles: HashSet<i32> = assigned[0].iter().flatten().map(|c| c.style_id).collect();
+        assert_eq!(sprint_styles.len(), 3, "expected 3 distinct styles in Sprint, got {:?}", sprint_styles);
+        // 15 unique characters assigned
+        let charas: HashSet<i32> = assigned.iter().flatten().flatten().map(|c| c.card.chara_id).collect();
+        assert_eq!(charas.len(), 15);
     }
 }

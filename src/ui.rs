@@ -5,6 +5,10 @@ use crate::master_db::load_master_db;
 use crate::models::*;
 use crate::optimizer::{build_optimal_plan, build_optimal_plan_with_progress, simulate_what_if_build, OptProgress};
 use crate::score_engine::compute_total_team_multiplier;
+use crate::telemetry_export::{
+    build_calibration_report, parse_score_input, serialize_calibration_report, suggested_calibration_filename,
+    CalibrationFeedback,
+};
 use crate::theme::{self, ThemeMode};
 use crate::umadump_loader::load_account;
 use crate::umadump_runner::UmadumpRunner;
@@ -312,6 +316,18 @@ pub struct UmaBestApp {
     setup_status_msg: String,
     setup_status_ok: Option<bool>,
 
+    show_export_log_modal: bool,
+    export_score_low: String,
+    export_score_avg: String,
+    export_score_high: String,
+    export_difficulty: String,
+    export_parfait: String,
+    export_tt_class: i32,
+    export_notes: String,
+    export_last_saved_path: Option<PathBuf>,
+    export_status_msg: String,
+    export_status_ok: Option<bool>,
+
     toast: Option<(String, Instant)>,
     ctx: egui::Context,
     bg_tx: Sender<BgMsg>,
@@ -425,6 +441,17 @@ impl UmaBestApp {
             setup_show_key: false,
             setup_status_msg: String::new(),
             setup_status_ok: None,
+            show_export_log_modal: false,
+            export_score_low: String::new(),
+            export_score_avg: String::new(),
+            export_score_high: String::new(),
+            export_difficulty: "top".to_string(),
+            export_parfait: "no".to_string(),
+            export_tt_class: 6,
+            export_notes: String::new(),
+            export_last_saved_path: None,
+            export_status_msg: String::new(),
+            export_status_ok: None,
             toast: None,
             ctx: ctx.clone(),
             bg_tx,
@@ -1137,6 +1164,11 @@ impl eframe::App for UmaBestApp {
             self.render_setup_wizard(ctx);
         }
 
+        // Calibration Log Export Modal
+        if self.show_export_log_modal && !self.show_setup_wizard {
+            self.render_export_log_modal(ctx);
+        }
+
         // Handle dropped umadump.exe on Dump tab when wizard is closed
         if !self.show_setup_wizard && self.active_tab == ActiveTab::Dump {
             let dropped = ctx.input(|i| i.raw.dropped_files.clone());
@@ -1237,6 +1269,14 @@ impl UmaBestApp {
             }
             if btn_secondary(ui, &i18n::t("plan.btn.reset_pins")).clicked() {
                 reset_overrides = true;
+            }
+            if btn_secondary(ui, &i18n::t("export_log.btn"))
+                .on_hover_text(i18n::t("export_log.btn_tip"))
+                .clicked()
+            {
+                self.export_status_msg.clear();
+                self.export_status_ok = None;
+                self.show_export_log_modal = true;
             }
             ui.add_space(10.0);
             if tab_pill_btn(ui, &i18n::t("plan.view.detailed"), !self.plan_compact_mode).clicked() {
@@ -3559,12 +3599,32 @@ impl UmaBestApp {
 
     fn render_current_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let p = theme::palette();
-        ui.label(RichText::new(i18n::t("current.title")).strong().size(16.0));
-        ui.label(
-            RichText::new(i18n::t("current.subtitle"))
-                .size(12.0)
-                .color(p.text_muted),
+        let mut open_export = false;
+        row_split_right(
+            ui,
+            34.0,
+            |ui| {
+                if btn_primary(ui, &i18n::t("export_log.btn"))
+                    .on_hover_text(i18n::t("export_log.btn_tip"))
+                    .clicked()
+                {
+                    open_export = true;
+                }
+            },
+            |ui| {
+                ui.label(RichText::new(i18n::t("current.title")).strong().size(16.0));
+                ui.label(
+                    RichText::new(i18n::t("current.subtitle"))
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
+            },
         );
+        if open_export {
+            self.export_status_msg.clear();
+            self.export_status_ok = None;
+            self.show_export_log_modal = true;
+        }
         ui.add_space(10.0);
 
         let mut open_vet: Option<(usize, usize)> = None;
@@ -4794,6 +4854,299 @@ impl UmaBestApp {
             self.show_setup_wizard = false;
         }
     }
+
+    fn build_calibration_json_string(&self) -> Result<String, String> {
+        let feedback = CalibrationFeedback {
+            tt_class: self.export_tt_class.clamp(1, 6),
+            opponent_difficulty: self.export_difficulty.clone(),
+            uses_parfait: self.export_parfait.clone(),
+            raw_score_low: self.export_score_low.trim().to_string(),
+            raw_score_avg: self.export_score_avg.trim().to_string(),
+            raw_score_high: self.export_score_high.trim().to_string(),
+            actual_score_low: parse_score_input(&self.export_score_low),
+            actual_score_avg: parse_score_input(&self.export_score_avg),
+            actual_score_high: parse_score_input(&self.export_score_high),
+            notes: self.export_notes.trim().to_string(),
+        };
+        let report = build_calibration_report(&self.core.master, &self.core.account, &self.core.plan, &feedback);
+        serialize_calibration_report(&report)
+    }
+
+    fn save_calibration_log_to_path(&mut self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        match self.build_calibration_json_string().and_then(|json| {
+            fs::write(path, json).map_err(|e| e.to_string())
+        }) {
+            Ok(()) => {
+                let p_str = path.to_string_lossy().into_owned();
+                let msg = i18n::tf("export_log.saved_ok", &[&p_str]);
+                self.export_last_saved_path = Some(path.to_path_buf());
+                self.export_status_ok = Some(true);
+                self.export_status_msg = msg.clone();
+                self.show_toast(msg);
+            }
+            Err(err) => {
+                let msg = i18n::tf("export_log.saved_err", &[&err]);
+                self.export_status_ok = Some(false);
+                self.export_status_msg = msg.clone();
+                self.show_toast(msg);
+            }
+        }
+    }
+
+    fn render_export_log_modal(&mut self, ctx: &egui::Context) {
+        let p = theme::palette();
+        let mut close_modal = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut do_save_as = false;
+        let mut do_quick_save = false;
+        let mut do_copy_json = false;
+        let mut do_open_folder = false;
+
+        let screen = ctx.screen_rect();
+        let mod_w = (screen.width() - 40.0).min(640.0).max(380.0);
+        let mod_h = (screen.height() - 40.0).min(585.0).max(360.0);
+
+        egui::Area::new(egui::Id::new("export_log_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(screen.size());
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                ui.painter().rect_filled(rect, CornerRadius::ZERO, p.backdrop);
+                if resp.clicked() {
+                    close_modal = true;
+                }
+            });
+
+        egui::Window::new("export_log_modal")
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .fixed_size(Vec2::new(mod_w, mod_h))
+            .max_size(Vec2::new(mod_w, mod_h))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.modal_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border_strong))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(Margin::same(18)),
+            )
+            .show(ctx, |ui| {
+                let inner_w = (mod_w - 36.0).max(340.0);
+                ui.set_width(inner_w);
+                ui.set_max_width(inner_w);
+
+                row_split_right(
+                    ui,
+                    28.0,
+                    |ui| {
+                        if btn_secondary(ui, "✕").clicked() {
+                            close_modal = true;
+                        }
+                    },
+                    |ui| {
+                        ui.label(RichText::new(i18n::t("export_log.title")).strong().size(17.5).color(p.text_primary));
+                    },
+                );
+                ui.add(
+                    egui::Label::new(RichText::new(i18n::t("export_log.subtitle")).size(12.0).color(p.text_muted)).wrap(),
+                );
+                ui.separator();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("export_log_scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if !self.core.account.is_loaded {
+                            egui::Frame::new()
+                                .fill(p.danger_bg)
+                                .stroke(Stroke::new(1.0_f32, p.error_text))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.add(egui::Label::new(RichText::new(i18n::t("export_log.no_data_warn")).size(12.0).color(p.error_text)).wrap());
+                                });
+                            ui.add_space(8.0);
+                        } else {
+                            let preview = i18n::tf(
+                                "export_log.model_preview",
+                                &[
+                                    &self.core.plan.current_team_rank,
+                                    &fmt_num(self.core.plan.current_team_rating as f64),
+                                    &format!("{:.2}", self.core.plan.support_bonus_pct),
+                                    &fmt_num(self.core.plan.current_avg_tt_score),
+                                    &fmt_num(self.core.plan.current_team_tt_score),
+                                ],
+                            );
+                            egui::Frame::new()
+                                .fill(p.accent_green_soft_bg)
+                                .stroke(Stroke::new(1.0_f32, p.accent_green_soft_border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::symmetric(10, 7))
+                                .show(ui, |ui| {
+                                    ui.add(egui::Label::new(RichText::new(preview).strong().size(12.0).color(p.accent_green_text)).wrap());
+                                });
+                            ui.add_space(8.0);
+                        }
+
+                        // Card 1: Real Team Trials scores (Low / Avg / High)
+                        card_box(ui, |ui| {
+                            ui.label(RichText::new(i18n::t("export_log.scores_title")).strong().size(13.5).color(p.text_primary));
+                            ui.add_space(6.0);
+                            ui.columns(3, |cols| {
+                                let w = (cols[0].available_width() - 6.0).max(90.0);
+                                cols[0].label(RichText::new(i18n::t("export_log.score_low")).size(11.5).color(p.text_secondary));
+                                cols[0].add(
+                                    egui::TextEdit::singleline(&mut self.export_score_low)
+                                        .desired_width(w)
+                                        .hint_text(i18n::t("export_log.score_hint_low")),
+                                );
+                                cols[1].label(RichText::new(i18n::t("export_log.score_avg")).size(11.5).color(p.text_secondary));
+                                cols[1].add(
+                                    egui::TextEdit::singleline(&mut self.export_score_avg)
+                                        .desired_width(w)
+                                        .hint_text(i18n::t("export_log.score_hint_avg")),
+                                );
+                                cols[2].label(RichText::new(i18n::t("export_log.score_high")).size(11.5).color(p.text_secondary));
+                                cols[2].add(
+                                    egui::TextEdit::singleline(&mut self.export_score_high)
+                                        .desired_width(w)
+                                        .hint_text(i18n::t("export_log.score_hint_high")),
+                                );
+                            });
+                        });
+
+                        ui.add_space(8.0);
+
+                        // Card 2: Opponent difficulty, Parfait usage, TT Class, Notes
+                        card_box(ui, |ui| {
+                            ui.label(RichText::new(i18n::t("export_log.diff_title")).strong().size(13.0).color(p.text_primary));
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for (val, key) in [
+                                    ("top", "export_log.diff_top"),
+                                    ("middle", "export_log.diff_mid"),
+                                    ("bottom", "export_log.diff_bot"),
+                                ] {
+                                    if tab_pill_btn(ui, &i18n::t(key), self.export_difficulty == val).clicked() {
+                                        self.export_difficulty = val.to_string();
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(i18n::t("export_log.parfait_title")).strong().size(13.0).color(p.text_primary));
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for (val, key) in [
+                                    ("no", "export_log.parfait_no"),
+                                    ("sometimes", "export_log.parfait_sometimes"),
+                                    ("always", "export_log.parfait_always"),
+                                ] {
+                                    if tab_pill_btn(ui, &i18n::t(key), self.export_parfait == val).clicked() {
+                                        self.export_parfait = val.to_string();
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(i18n::t("export_log.class_title")).strong().size(12.5).color(p.text_primary));
+                                for cls in 1..=6 {
+                                    let lbl = format!("Class {}", cls);
+                                    if tab_pill_btn(ui, &lbl, self.export_tt_class == cls).clicked() {
+                                        self.export_tt_class = cls;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(i18n::t("export_log.notes_label")).size(12.0).color(p.text_secondary));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.export_notes)
+                                    .desired_width((ui.available_width() - 8.0).max(200.0))
+                                    .hint_text(i18n::t("export_log.notes_hint")),
+                            );
+                        });
+
+                        if !self.export_status_msg.is_empty() {
+                            ui.add_space(8.0);
+                            let col = match self.export_status_ok {
+                                Some(true) => p.accent_green_text,
+                                Some(false) => p.error_text,
+                                None => p.text_primary,
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add(egui::Label::new(RichText::new(&self.export_status_msg).size(12.0).color(col)).wrap());
+                                if self.export_last_saved_path.is_some() && btn_secondary(ui, &i18n::t("export_log.btn_open_folder")).clicked() {
+                                    do_open_folder = true;
+                                }
+                            });
+                        }
+
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if btn_primary(ui, &i18n::t("export_log.btn_save_as")).clicked() {
+                                do_save_as = true;
+                            }
+                            if btn_secondary(ui, &i18n::t("export_log.btn_quick_save")).clicked() {
+                                do_quick_save = true;
+                            }
+                            if btn_secondary(ui, &i18n::t("export_log.btn_copy_json")).clicked() {
+                                do_copy_json = true;
+                            }
+                            if btn_secondary(ui, &i18n::t("export_log.btn_close")).clicked() {
+                                close_modal = true;
+                            }
+                        });
+                    });
+            });
+
+        if do_save_as {
+            let def_name = suggested_calibration_filename(&self.core.plan);
+            if let Some(path) = save_json_file_dialog(&def_name) {
+                self.save_calibration_log_to_path(&path);
+            }
+        }
+        if do_quick_save {
+            let def_name = suggested_calibration_filename(&self.core.plan);
+            let target = self.core.app_dir.join("calibration_logs").join(def_name);
+            self.save_calibration_log_to_path(&target);
+        }
+        if do_copy_json {
+            match self.build_calibration_json_string() {
+                Ok(json) => {
+                    ctx.copy_text(json);
+                    let msg = i18n::t("export_log.copied_ok");
+                    self.export_status_ok = Some(true);
+                    self.export_status_msg = msg.clone();
+                    self.show_toast(msg);
+                }
+                Err(err) => {
+                    let msg = i18n::tf("export_log.saved_err", &[&err]);
+                    self.export_status_ok = Some(false);
+                    self.export_status_msg = msg.clone();
+                    self.show_toast(msg);
+                }
+            }
+        }
+        if do_open_folder {
+            if let Some(path) = &self.export_last_saved_path {
+                let _ = std::process::Command::new("explorer")
+                    .arg(format!("/select,{}", path.display()))
+                    .spawn();
+            }
+        }
+        if close_modal {
+            self.show_export_log_modal = false;
+        }
+    }
 }
 
 fn pick_exe_file_dialog() -> Option<PathBuf> {
@@ -4859,6 +5212,95 @@ fn pick_exe_file_dialog() -> Option<PathBuf> {
         n_file_offset: 0,
         n_file_extension: 0,
         lpstr_def_ext: ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: ptr::null(),
+        lp_template_name: ptr::null(),
+        pv_reserved: ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+
+    let ok = unsafe { func(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let nul_pos = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path_str = String::from_utf16_lossy(&file_buf[..nul_pos]);
+    if path_str.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path_str))
+    }
+}
+
+fn save_json_file_dialog(default_name: &str) -> Option<PathBuf> {
+    use libloading::{Library, Symbol};
+    use std::ffi::c_void;
+    use std::ptr;
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut c_void,
+        h_instance: *mut c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_custom_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: *const c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    type FnGetSaveFileNameW = unsafe extern "system" fn(*mut OpenFileNameW) -> i32;
+    let lib = unsafe { Library::new("comdlg32.dll") }.ok()?;
+    let func: Symbol<FnGetSaveFileNameW> = unsafe { lib.get(b"GetSaveFileNameW\0") }.ok()?;
+
+    let mut file_buf = vec![0_u16; 1024];
+    let def_u16: Vec<u16> = default_name.encode_utf16().collect();
+    let copy_len = def_u16.len().min(file_buf.len().saturating_sub(1));
+    file_buf[..copy_len].copy_from_slice(&def_u16[..copy_len]);
+
+    let filter: Vec<u16> = "Calibration Log (*.json)\0*.json\0All files (*.*)\0*.*\0\0".encode_utf16().collect();
+    let title_str = format!("{}\0", i18n::t("export_log.dialog_title"));
+    let title: Vec<u16> = title_str.encode_utf16().collect();
+    let def_ext: Vec<u16> = "json\0".encode_utf16().collect();
+
+    const OFN_OVERWRITEPROMPT: u32 = 0x0000_0002;
+    const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: ptr::null_mut(),
+        h_instance: ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: ptr::null_mut(),
+        n_max_custom_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: ptr::null(),
+        lpstr_title: title.as_ptr(),
+        flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: def_ext.as_ptr(),
         l_cust_data: 0,
         lpfn_hook: ptr::null(),
         lp_template_name: ptr::null(),

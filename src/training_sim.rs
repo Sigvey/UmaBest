@@ -1,6 +1,6 @@
 use crate::models::*;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SimCard {
     pub support_card_id: i32,
     pub chara_id: i32,
@@ -15,6 +15,9 @@ pub struct SimCard {
     pub race_bonus: f64,
     pub sp_bonus: f64,
     pub hint_levels: f64,
+    #[allow(dead_code)]
+    pub hint_freq: f64,
+    pub failure_prot: f64,
     pub stat_bonuses: [f64; 5],
     pub init_stats: [f64; 5],
     pub energy_cost_red: f64,
@@ -55,6 +58,8 @@ impl SimCard {
             race_bonus: e.race_bonus as f64,
             sp_bonus: e.skill_point_bonus as f64,
             hint_levels: e.hint_levels as f64,
+            hint_freq: stats_opt.map(|cs| cs.hint_freq).unwrap_or(0.0),
+            failure_prot: stats_opt.map(|cs| cs.failure_protection).unwrap_or(e.failure_protection as f64),
             stat_bonuses,
             init_stats,
             energy_cost_red: e.energy_cost_red as f64,
@@ -77,6 +82,8 @@ impl SimCard {
             race_bonus: cs.race_bonus,
             sp_bonus: cs.skill_point_bonus,
             hint_levels: cs.hint_levels,
+            hint_freq: cs.hint_freq,
+            failure_prot: cs.failure_protection,
             stat_bonuses: [cs.speed_bonus, cs.stamina_bonus, cs.power_bonus, cs.guts_bonus, cs.wit_bonus],
             init_stats: [cs.init_speed, cs.init_stamina, cs.init_power, cs.init_guts, cs.init_wit],
             energy_cost_red: cs.energy_cost_red,
@@ -89,7 +96,12 @@ impl SimCard {
 #[derive(Clone, Debug, Default)]
 pub struct SimulatedCareerResult {
     pub stats: [i32; 5],
+    #[allow(dead_code)]
+    pub stats_p50: [i32; 5],
+    #[allow(dead_code)]
+    pub stats_p75: [i32; 5],
     pub sp_budget: i32,
+    #[allow(dead_code)]
     pub avg_hint_levels: f64,
 }
 
@@ -145,153 +157,92 @@ pub fn parse_blue_sparks(p1: Option<&LocalParentOption>, p2: Option<&UmaMoeCandi
 }
 
 #[derive(Clone, Copy)]
-struct FacilityModel {
-    gain: [f64; 5],
-    sp_gain: f64,
-    energy_delta: f64,
-}
+struct Rng64(u64);
 
-fn build_facility_models(
-    cards: &[SimCard],
-    growth: [f64; 5],
-    scen_stat_mult: f64,
-    scen_sp_scale: f64,
-) -> [FacilityModel; 5] {
-    // Official career average Lv3.5-Lv4 + Summer Lv5 base yields & energy costs per facility
-    const BASE_YIELDS: [[f64; 5]; 5] = [
-        [13.4, 0.0, 6.2, 0.0, 0.0],  // Speed
-        [0.0, 12.2, 0.0, 6.0, 0.0],  // Stamina
-        [0.0, 6.0, 11.0, 0.0, 0.0],  // Power
-        [4.8, 0.0, 4.8, 11.2, 0.0],  // Guts
-        [3.6, 0.0, 0.0, 0.0, 12.2],  // Wit
-    ];
-    const BASE_SP: [f64; 5] = [2.2, 2.0, 2.0, 2.0, 4.2];
-    const BASE_ENERGY: [f64; 5] = [-21.0, -20.0, -21.0, -23.0, 5.0];
-
-    let mut out = [FacilityModel {
-        gain: [0.0; 5],
-        sp_gain: 0.0,
-        energy_delta: 0.0,
-    }; 5];
-
-    for f in 0..5 {
-        let mut p_rain_list: Vec<(f64, f64)> = Vec::with_capacity(6);
-        let mut non_rain_exp = 0.0;
-        let mut exp_te = 0.0;
-        let mut exp_mood = 0.0;
-        let mut exp_stat_bonus = [0.0; 5];
-        let mut exp_sp_bonus = 0.0;
-        let mut exp_ec_red = 0.0;
-        let mut exp_wit_rec = 0.0;
-
-        for c in cards {
-            let p_appear = if c.type_idx == f {
-                (100.0 + c.spec_prio.max(0.0)) / (550.0 + c.spec_prio.max(0.0))
-            } else if c.type_idx < 5 {
-                100.0 / (550.0 + c.spec_prio.max(0.0))
-            } else {
-                100.0 / 550.0
-            };
-            let bond_uptime = (0.64 + c.init_friend * 0.0045).clamp(0.64, 0.88);
-            let p_rain = if c.type_idx == f { p_appear * bond_uptime } else { 0.0 };
-            let p_non = (p_appear - p_rain).max(0.0);
-
-            if p_rain > 0.0 {
-                p_rain_list.push((p_rain, 1.0 + c.friend_bonus / 100.0));
-            }
-            non_rain_exp += p_non;
-
-            // Player strongly targets clicks when rainbow cards land on this facility
-            let active_w = if p_rain > 0.0 {
-                (p_rain * 2.15).clamp(p_appear, 0.90)
-            } else {
-                p_non
-            };
-            exp_te += active_w * (c.training_eff / 100.0);
-            exp_mood += active_w * (c.mood_effect / 100.0);
-            for s in 0..5 {
-                if BASE_YIELDS[f][s] > 0.0 {
-                    exp_stat_bonus[s] += active_w * c.stat_bonuses[s];
-                }
-            }
-            exp_sp_bonus += active_w * c.sp_bonus;
-            exp_ec_red += active_w * (c.energy_cost_red / 100.0);
-            if f == 4 && p_rain > 0.0 {
-                exp_wit_rec += active_w * c.wit_friend_rec;
-            }
+impl Rng64 {
+    #[inline]
+    fn from_seed(cat_index: usize, sid: i32, rollout: usize) -> Self {
+        let mut x = 0x9E37_79B9_7F4A_7C15_u64
+            ^ ((cat_index as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+            ^ (((sid as u64).wrapping_add(1)).wrapping_mul(0x94D0_49BB_1331_11EB))
+            ^ ((rollout as u64).wrapping_add(1)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        if x == 0 {
+            x = 0x1234_5678_9ABC_DEF0;
         }
-
-        // Exact expectation over all 2^m rainbow subsets of matching cards on facility f
-        let m = p_rain_list.len().min(6);
-        let mut p_zero = 1.0_f64;
-        let mut cond_num = 0.0_f64;
-        let mut exp_rain_cards = 0.0_f64;
-        for mask in 0..(1_usize << m) {
-            let mut prob = 1.0_f64;
-            let mut prod_friend = 1.0_f64;
-            let mut cnt = 0.0_f64;
-            for i in 0..m {
-                let (pr, fm) = p_rain_list[i];
-                if (mask & (1 << i)) != 0 {
-                    prob *= pr;
-                    prod_friend *= fm;
-                    cnt += 1.0;
-                } else {
-                    prob *= 1.0 - pr;
-                }
-            }
-            if mask == 0 {
-                p_zero = prob;
-            } else {
-                cond_num += prob * prod_friend;
-                exp_rain_cards += prob * cnt;
-            }
-        }
-        let p_any = (1.0 - p_zero).max(0.0);
-        let eff_rainbow_mult = if p_any > 1e-6 {
-            let cond_mult = cond_num / p_any;
-            // Selection leverage: having 2-3 rainbows creates double/triple spikes worth clicking often
-            let pick_leverage = p_any / (p_any + 0.24);
-            1.0 + (cond_mult - 1.0) * pick_leverage
-        } else {
-            1.0
-        };
-
-        let avg_rain_present = if p_any > 1e-6 {
-            (exp_rain_cards / p_any) * (p_any / (p_any + 0.24))
-        } else {
-            0.0
-        };
-        let total_cards_present = (avg_rain_present + non_rain_exp).min(5.0);
-        let headcount_mult = 1.0 + 0.05 * total_cards_present;
-        let te_mult = 1.0 + exp_te;
-        let mood_mult = 1.0 + 0.20 * (1.0 + exp_mood);
-
-        let total_facility_mult = eff_rainbow_mult * headcount_mult * te_mult * mood_mult * scen_stat_mult;
-
-        let mut gain = [0.0; 5];
-        for s in 0..5 {
-            if BASE_YIELDS[f][s] > 0.0 {
-                gain[s] = (BASE_YIELDS[f][s] + exp_stat_bonus[s]) * total_facility_mult * (1.0 + growth[s]);
-            }
-        }
-        let sp_gain = (BASE_SP[f] + exp_sp_bonus) * headcount_mult * te_mult * scen_sp_scale;
-        let energy_delta = if BASE_ENERGY[f] < 0.0 {
-            BASE_ENERGY[f] * (1.0 - exp_ec_red.min(0.45))
-        } else {
-            BASE_ENERGY[f] + exp_wit_rec * (p_any / (p_any + 0.24))
-        };
-
-        out[f] = FacilityModel {
-            gain,
-            sp_gain,
-            energy_delta,
-        };
+        Self(x)
     }
 
-    out
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    #[inline]
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / 9007199254740992.0)
+    }
 }
 
+// Official facility Lv1..Lv5 base stat yields: LEVEL_YIELDS[facility][lv_0..4][stat]
+const LEVEL_YIELDS: [[[f64; 5]; 5]; 5] = [
+    // Speed (0)
+    [
+        [10.0, 0.0, 5.0, 0.0, 0.0],
+        [11.0, 0.0, 5.0, 0.0, 0.0],
+        [12.0, 0.0, 5.0, 0.0, 0.0],
+        [13.0, 0.0, 6.0, 0.0, 0.0],
+        [14.0, 0.0, 7.0, 0.0, 0.0],
+    ],
+    // Stamina (1)
+    [
+        [0.0, 9.0, 0.0, 4.0, 0.0],
+        [0.0, 10.0, 0.0, 4.0, 0.0],
+        [0.0, 11.0, 0.0, 5.0, 0.0],
+        [0.0, 12.0, 0.0, 5.0, 0.0],
+        [0.0, 13.0, 0.0, 6.0, 0.0],
+    ],
+    // Power (2)
+    [
+        [0.0, 5.0, 8.0, 0.0, 0.0],
+        [0.0, 5.0, 9.0, 0.0, 0.0],
+        [0.0, 5.0, 10.0, 0.0, 0.0],
+        [0.0, 6.0, 11.0, 0.0, 0.0],
+        [0.0, 7.0, 12.0, 0.0, 0.0],
+    ],
+    // Guts (3)
+    [
+        [4.0, 0.0, 4.0, 8.0, 0.0],
+        [4.0, 0.0, 4.0, 9.0, 0.0],
+        [4.0, 0.0, 4.0, 10.0, 0.0],
+        [5.0, 0.0, 5.0, 11.0, 0.0],
+        [5.0, 0.0, 5.0, 12.0, 0.0],
+    ],
+    // Wit (4)
+    [
+        [2.0, 0.0, 0.0, 0.0, 9.0],
+        [3.0, 0.0, 0.0, 0.0, 10.0],
+        [3.0, 0.0, 0.0, 0.0, 11.0],
+        [4.0, 0.0, 0.0, 0.0, 12.0],
+        [4.0, 0.0, 0.0, 0.0, 13.0],
+    ],
+];
+
+const LEVEL_ENERGY: [[f64; 5]; 5] = [
+    [-21.0, -22.0, -23.0, -24.0, -25.0], // Speed
+    [-19.0, -20.0, -21.0, -22.0, -23.0], // Stamina
+    [-20.0, -21.0, -22.0, -23.0, -24.0], // Power
+    [-22.0, -23.0, -24.0, -25.0, -26.0], // Guts
+    [5.0, 5.0, 5.0, 5.0, 5.0],           // Wit
+];
+
+const BASE_SP_FAC: [f64; 5] = [2.0, 2.0, 2.0, 2.0, 4.5];
+
+#[allow(dead_code)]
 pub fn simulate_career(
     cards: &[SimCard],
     trainee: Option<&MasterCard>,
@@ -300,6 +251,29 @@ pub fn simulate_career(
     cat_index: usize,
     scen: Option<&MasterScenario>,
     recovery_hint_power: f64,
+) -> SimulatedCareerResult {
+    simulate_career_mc(cards, trainee, rarity, blue_sparks, cat_index, scen, recovery_hint_power, None, 130, 32)
+}
+
+#[derive(Clone, Copy, Default)]
+struct RolloutOutcome {
+    stats: [f64; 5],
+    sp: f64,
+    quality: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn simulate_career_mc(
+    cards: &[SimCard],
+    trainee: Option<&MasterCard>,
+    rarity: i32,
+    blue_sparks: [f64; 5],
+    cat_index: usize,
+    scen: Option<&MasterScenario>,
+    recovery_hint_power: f64,
+    target_sta_override: Option<f64>,
+    affinity_score: i32,
+    rollouts: usize,
 ) -> SimulatedCareerResult {
     let sid = scen.map(|s| s.scenario_id).unwrap_or(5);
     let caps = if let Some(sc) = scen {
@@ -326,6 +300,7 @@ pub fn simulate_career(
         [0.10, 0.0, 0.10, 0.0, 0.05]
     };
 
+    let n_cards = cards.len().min(6);
     let mut total_rb = 0.0;
     let mut sum_hints = 0.0;
     let mut has_pal_or_group = false;
@@ -338,23 +313,27 @@ pub fn simulate_career(
     let mut link_cards = 0;
 
     let r = rarity.clamp(1, 5) as f64;
-    let mut stats = [
+    let mut base_start_stats = [
         115.0 + r * 10.0,
         105.0 + r * 8.0,
         105.0 + r * 8.0,
         100.0 + r * 6.0,
         110.0 + r * 8.0,
     ];
+    // Turn-0 inheritance grants ~58% of blue sparks upfront; the remainder depends on April Year 2 & 3 Inspirations
     for s in 0..5 {
-        stats[s] += blue_sparks[s];
+        base_start_stats[s] += blue_sparks[s] * 0.58;
     }
 
-    for c in cards {
+    let mut card_init_bond = [0.0_f64; 6];
+    let mut card_total_w = [550.0_f64; 6];
+    for i in 0..n_cards {
+        let c = &cards[i];
         total_rb += c.race_bonus;
         sum_hints += c.hint_levels;
         total_event_rec += c.event_rec;
         for s in 0..5 {
-            stats[s] += c.init_stats[s];
+            base_start_stats[s] += c.init_stats[s];
         }
         if c.type_idx == 5 {
             has_pal_or_group = true;
@@ -372,6 +351,8 @@ pub fn simulate_career(
                 link_cards += 1;
             }
         }
+        card_init_bond[i] = c.init_friend.clamp(0.0, 100.0);
+        card_total_w[i] = 550.0 + if c.type_idx < 5 { c.spec_prio.max(0.0) } else { 0.0 };
     }
 
     let trainee_link = match (trainee, scen) {
@@ -380,72 +361,73 @@ pub fn simulate_career(
     };
     let rb_event_scale = 1.0 + (total_rb / 100.0) * 0.55;
 
-    // Scenario calibration: turns, event stats, training rate, SP budget
-    let (turns, scen_stat_mult, scen_sp_scale, base_sp, event_stats, pal_bonus_all) = if sid == 5 {
-        let has_god = goddess_lb >= 0;
-        let god_scale = if has_god { 0.85 + (goddess_lb as f64) * 0.04 } else { 0.0 };
-        let t = 49 + if has_god { 4 } else { 0 };
-        let mult = 1.32 + 0.09 * god_scale;
-        let ev = [205.0, 185.0, 200.0, 180.0, 195.0];
-        let bsp = 1980.0 + 330.0 * god_scale + total_rb * 6.0 + sum_hints * 22.0;
-        (t, mult, 1.09, bsp, ev, 9.0 * god_scale)
-    } else if sid == 3 {
-        let lh_scale = if light_hello_lb >= 0 {
-            0.85 + (light_hello_lb as f64) * 0.04
-        } else if light_hello_r {
-            0.45
+    let (turns, scen_stat_mult, scen_sp_scale, base_sp, event_stats, pal_bonus_all, goddess_interval, concert_ramp, unity_burst_stats) =
+        if sid == 5 {
+            let has_god = goddess_lb >= 0;
+            let god_scale = if has_god { 0.85 + (goddess_lb as f64) * 0.04 } else { 0.0 };
+            let t = 51 + if has_god { 4 } else { 0 };
+            let mult = 1.19 + 0.08 * god_scale;
+            let ev = [225.0, 200.0, 220.0, 195.0, 215.0];
+            let bsp = 1680.0 + 240.0 * god_scale + total_rb * 6.0 + sum_hints * 22.0;
+            let g_int = if has_god { 6 } else { 8 };
+            (t, mult, 1.08, bsp, ev, 9.0 * god_scale, g_int, 0.0, 0.0)
+        } else if sid == 3 {
+            let lh_scale = if light_hello_lb >= 0 {
+                0.85 + (light_hello_lb as f64) * 0.04
+            } else if light_hello_r {
+                0.45
+            } else {
+                0.0
+            };
+            let t = 45 + if light_hello_lb >= 0 { 4 } else if light_hello_r { 2 } else { 0 };
+            let mult = 1.00 + 0.05 * lh_scale + 0.02 * ((link_cards + trainee_link).min(2) as f64);
+            let ev = [180.0, 115.0, 125.0, 110.0, 180.0];
+            let bsp = 1780.0 + 260.0 * lh_scale + total_rb * 5.0 + sum_hints * 24.0;
+            (t, mult, 1.08, bsp, ev, 7.0 * lh_scale, 0, 0.16 + 0.06 * lh_scale, 0.0)
+        } else if sid == 4 {
+            let rb_fac = (total_rb / 100.0).min(0.65);
+            let t = 37;
+            let mult = 0.96 + rb_fac * 0.30;
+            let ev = [150.0, 160.0, 150.0, 140.0, 150.0];
+            let bsp = 1650.0 + total_rb * 16.0 + sum_hints * 18.0;
+            (t, mult, 0.96, bsp, ev, 0.0, 0, 0.0, 0.0)
+        } else if sid == 2 {
+            let rk_scale = if riko_lb >= 0 { 0.85 + (riko_lb as f64) * 0.04 } else { 0.0 };
+            let t = 44 + if riko_lb >= 0 { 3 } else { 0 };
+            let mult = 0.94 + 0.04 * rk_scale;
+            let ev = [135.0, 145.0, 140.0, 135.0, 135.0];
+            let bsp = 1520.0 + 180.0 * rk_scale + total_rb * 5.0 + sum_hints * 18.0;
+            (t, mult, 0.94, bsp, ev, 6.0 * rk_scale, 0, 0.0, 22.0 + 6.0 * rk_scale)
+        } else if sid > 5 {
+            let avg_cap = (caps[0] + caps[1] + caps[2] + caps[3] + caps[4]) / 5.0;
+            let cap_scale = (avg_cap / 1440.0).clamp(1.0, 1.35);
+            let t = 51;
+            let mult = 1.18 * cap_scale;
+            let ev = [185.0 * cap_scale; 5];
+            let bsp = 2050.0 * cap_scale + total_rb * 6.0 + sum_hints * 22.0;
+            (t, mult, 1.08, bsp, ev, 6.0, 0, 0.0, 0.0)
         } else {
-            0.0
+            let t = 41 + if has_ura_pal { 2 } else { 0 };
+            let mult = 0.90;
+            let ev = [115.0, 115.0, 115.0, 110.0, 115.0];
+            let bsp = 1320.0 + total_rb * 4.0 + sum_hints * 15.0;
+            (t, mult, 0.90, bsp, ev, 0.0, 0, 0.0, 0.0)
         };
-        let t = 45 + if light_hello_lb >= 0 { 4 } else if light_hello_r { 2 } else { 0 };
-        let mult = 1.15 + 0.06 * lh_scale + 0.02 * ((link_cards + trainee_link).min(2) as f64);
-        let ev = [185.0, 115.0, 128.0, 110.0, 185.0];
-        let bsp = 2000.0 + 320.0 * lh_scale + total_rb * 5.0 + sum_hints * 24.0;
-        (t, mult, 1.10, bsp, ev, 7.0 * lh_scale)
-    } else if sid == 4 {
-        let rb_fac = (total_rb / 100.0).min(0.65);
-        let t = 37;
-        let mult = 1.00 + rb_fac * 0.34;
-        let ev = [145.0, 155.0, 145.0, 135.0, 145.0];
-        let bsp = 1650.0 + total_rb * 16.0 + sum_hints * 18.0;
-        (t, mult, 0.96, bsp, ev, 0.0)
-    } else if sid == 2 {
-        let rk_scale = if riko_lb >= 0 { 0.85 + (riko_lb as f64) * 0.04 } else { 0.0 };
-        let t = 44 + if riko_lb >= 0 { 3 } else { 0 };
-        let mult = 1.05 + 0.05 * rk_scale;
-        let ev = [135.0, 145.0, 140.0, 135.0, 135.0];
-        let bsp = 1520.0 + 180.0 * rk_scale + total_rb * 5.0 + sum_hints * 18.0;
-        (t, mult, 0.94, bsp, ev, 6.0 * rk_scale)
-    } else if sid > 5 {
-        let avg_cap = (caps[0] + caps[1] + caps[2] + caps[3] + caps[4]) / 5.0;
-        let cap_scale = (avg_cap / 1440.0).clamp(1.0, 1.35);
-        let t = 51;
-        let mult = 1.28 * cap_scale;
-        let ev = [185.0 * cap_scale; 5];
-        let bsp = 2050.0 * cap_scale + total_rb * 6.0 + sum_hints * 22.0;
-        (t, mult, 1.08, bsp, ev, 6.0)
-    } else {
-        let t = 41 + if has_ura_pal { 2 } else { 0 };
-        let mult = 0.96;
-        let ev = [115.0, 115.0, 115.0, 110.0, 115.0];
-        let bsp = 1320.0 + total_rb * 4.0 + sum_hints * 15.0;
-        (t, mult, 0.90, bsp, ev, 0.0)
-    };
 
+    let mut scaled_event = [0.0_f64; 5];
     for s in 0..5 {
-        stats[s] += event_stats[s] * rb_event_scale * (1.0 + growth[s] * 0.35);
+        scaled_event[s] = event_stats[s] * rb_event_scale * (1.0 + growth[s] * 0.35);
     }
 
-    let facilities = build_facility_models(cards, growth, scen_stat_mult, scen_sp_scale);
-
-    // Distance-specific target weights
     let base_req_sta = match cat_index {
         3 => 1160.0,
         2 => 880.0,
         0 => 460.0,
         _ => 580.0,
     };
-    let req_sta = (base_req_sta - recovery_hint_power).max(400.0);
+    let req_sta = target_sta_override
+        .unwrap_or_else(|| (base_req_sta - recovery_hint_power).max(400.0))
+        .max(380.0);
 
     let (w_spd, w_pow, w_gut, w_wit) = match cat_index {
         0 => (1.35, 0.90, 0.62, 1.15),
@@ -455,87 +437,323 @@ pub fn simulate_career(
         _ => (1.30, 0.95, 0.66, 1.15),
     };
 
-    let mut energy = 100.0_f64;
-    let mut sp = base_sp;
-    let mut pal_dates_left = if has_pal_or_group { 5 } else { 0 };
+    // Career phase schedule
+    let junior_end = (turns * 28) / 100;
+    let insp1_turn = (turns * 34) / 100;
+    let summer1_start = (turns * 52) / 100;
+    let insp2_turn = (turns * 68) / 100;
+    let summer2_start = (turns * 84) / 100;
 
-    for _turn in 0..turns {
-        if energy < 22.0 {
-            if pal_dates_left > 0 {
-                energy = (energy + 36.0 + total_event_rec * 0.15).min(100.0);
+    let growth_mult = [
+        1.0 + growth[0],
+        1.0 + growth[1],
+        1.0 + growth[2],
+        1.0 + growth[3],
+        1.0 + growth[4],
+    ];
+    let inv_turns = 1.0 / (turns as f64).max(1.0);
+    let mut early_stats = base_start_stats;
+    for s in 0..5 {
+        early_stats[s] = (early_stats[s] + scaled_event[s] * 0.40).min(caps[s]);
+    }
+    let late_ev_step = [
+        scaled_event[0] * 0.60 * inv_turns,
+        scaled_event[1] * 0.60 * inv_turns,
+        scaled_event[2] * 0.60 * inv_turns,
+        scaled_event[3] * 0.60 * inv_turns,
+        scaled_event[4] * 0.60 * inv_turns,
+    ];
+
+    let aff_mult = (1.0 + (affinity_score.max(0) as f64) / 100.0).clamp(1.0, 3.2);
+    let p_blue_insp = (0.26 * aff_mult).clamp(0.18, 0.92);
+
+    const FAC_STATS: [&[usize]; 5] = [&[0, 2], &[1, 3], &[1, 2], &[0, 2, 3], &[0, 4]];
+
+    let n_roll = rollouts.clamp(1, 64);
+    let mut outcomes = [RolloutOutcome::default(); 64];
+
+    for r_idx in 0..n_roll {
+        let mut rng = Rng64::from_seed(cat_index, sid, r_idx);
+        let mut stats = early_stats;
+
+        let mut bond = card_init_bond;
+        let mut clicks = [0_u8; 5];
+        let mut energy = 100.0_f64;
+        let mut sp = base_sp;
+        let mut pal_dates_left = if has_pal_or_group { 5 } else { 0 };
+        let mut train_count = 0_usize;
+
+        for turn in 0..turns {
+            // Classic/Senior Event stats drip (respecting 1200 halving)
+            for s in 0..5 {
+                let rate = if stats[s] >= 1200.0 { 0.50 } else { 1.0 };
+                stats[s] = (stats[s] + late_ev_step[s] * rate).min(caps[s]);
+            }
+
+            // April Year 2 & Year 3 Inspiration Events
+            if turn == insp1_turn || turn == insp2_turn {
                 for s in 0..5 {
-                    stats[s] = (stats[s] + 10.0 + pal_bonus_all).min(caps[s]);
+                    if blue_sparks[s] > 0.0 && rng.next_f64() < p_blue_insp {
+                        let rate = if stats[s] >= 1200.0 { 0.50 } else { 1.0 };
+                        stats[s] = (stats[s] + blue_sparks[s] * 0.27 * rate).min(caps[s]);
+                        sp += 12.0;
+                    }
+                }
+            }
+
+            let is_summer = (turn >= summer1_start && turn < summer1_start + 4)
+                || (turn >= summer2_start && turn < summer2_start + 4);
+            let is_junior = turn < junior_end;
+
+            let mut scen_turn_mult = scen_stat_mult;
+            if sid == 3 {
+                // Grand Concert song buffs accumulate over the career
+                scen_turn_mult *= 1.0 + concert_ramp * (turn as f64 * inv_turns);
+            } else if sid == 4 && !is_junior && turn % 9 == 0 {
+                // Trackblazer shop items boost key stats periodically
+                for s in 0..5 {
+                    let rate = if stats[s] >= 1200.0 { 0.50 } else { 1.0 };
+                    stats[s] = (stats[s] + 8.0 * rate).min(caps[s]);
+                }
+            }
+
+            // Dynamic marginal stamina weight adjusted by Guts stamina relief
+            let guts_relief = (stats[3] - 500.0).max(0.0) * 0.12;
+            let dyn_req_sta = (req_sta - guts_relief).max(380.0);
+            let sta_deficit = dyn_req_sta - stats[1];
+            let w_sta = if sta_deficit > 200.0 {
+                2.10
+            } else if sta_deficit > 0.0 {
+                1.25 + (sta_deficit / 200.0) * 0.85
+            } else if sta_deficit > -90.0 {
+                0.35
+            } else {
+                0.05
+            };
+            let weights = [w_spd, w_sta, w_pow, w_gut, w_wit];
+
+            let bond_incentive = if is_junior { 14.0 } else { 5.0 };
+
+            // Single O(n_cards) pass: roll board placement, trickle bond, and accumulate all 5 facilities
+            let mut card_fac = [5_usize; 6];
+            let mut prod_rainbow = [1.0_f64; 5];
+            let mut cnt_present = [0_i32; 5];
+            let mut cnt_unbonded = [0_i32; 5];
+            let mut sum_te = [0.0_f64; 5];
+            let mut sum_mood = [0.0_f64; 5];
+            let mut stat_bonus = [[0.0_f64; 5]; 5];
+            let mut sp_bonus = [0.0_f64; 5];
+            let mut ec_red = [0.0_f64; 5];
+            let mut fail_keep = [1.0_f64; 5];
+            let mut wit_rec = 0.0_f64;
+
+            for i in 0..n_cards {
+                let c = &cards[i];
+                let roll = rng.next_f64() * card_total_w[i];
+                let f = if c.type_idx < 5 {
+                    let w_spec = 100.0 + c.spec_prio.max(0.0);
+                    if roll < w_spec {
+                        c.type_idx
+                    } else {
+                        let idx = ((roll - w_spec) * 0.01) as usize;
+                        if idx >= 4 {
+                            5
+                        } else if idx < c.type_idx {
+                            idx
+                        } else {
+                            idx + 1
+                        }
+                    }
+                } else {
+                    let idx = (roll * 0.01) as usize;
+                    if idx >= 5 { 5 } else { idx }
+                };
+                card_fac[i] = f;
+                let cur_b = (bond[i] + 0.35).min(100.0);
+                bond[i] = cur_b;
+
+                if f < 5 {
+                    cnt_present[f] += 1;
+                    if cur_b < 80.0 {
+                        cnt_unbonded[f] += 1;
+                    } else if c.type_idx == f {
+                        prod_rainbow[f] *= 1.0 + c.friend_bonus * 0.01;
+                        if f == 4 {
+                            wit_rec += c.wit_friend_rec;
+                        }
+                    }
+                    sum_te[f] += c.training_eff * 0.01;
+                    sum_mood[f] += c.mood_effect * 0.01;
+                    for &s in FAC_STATS[f] {
+                        stat_bonus[f][s] += c.stat_bonuses[s];
+                    }
+                    sp_bonus[f] += c.sp_bonus;
+                    ec_red[f] += c.energy_cost_red * 0.01;
+                    fail_keep[f] *= 1.0 - (c.failure_prot * 0.01).clamp(0.0, 0.85);
+                }
+            }
+
+            let mut best_f = 0_usize;
+            let mut best_ev = f64::NEG_INFINITY;
+            let mut best_gain = [0.0_f64; 5];
+            let mut best_sp = 0.0_f64;
+            let mut best_ed = 0.0_f64;
+            let mut best_fail = 0.0_f64;
+
+            for f in 0..5 {
+                let lv = if is_summer { 4 } else { (clicks[f] >> 2).min(4) as usize };
+                let base_y = LEVEL_YIELDS[f][lv];
+
+                let headcount_mult = 1.0 + 0.05 * (cnt_present[f].min(5) as f64);
+                let te_mult = 1.0 + sum_te[f];
+                let mood_mult = 1.0 + 0.20 * (1.0 + sum_mood[f]);
+                let tot_mult = prod_rainbow[f] * headcount_mult * te_mult * mood_mult * scen_turn_mult;
+
+                let mut gain = [0.0_f64; 5];
+                let mut raw_val = 0.0_f64;
+                for &s in FAC_STATS[f] {
+                    let g = (base_y[s] + stat_bonus[f][s]) * tot_mult * growth_mult[s];
+                    gain[s] = g;
+                    let room = (caps[s] - stats[s]).max(0.0);
+                    let eff_rate = if stats[s] >= 1200.0 { 0.50 } else { 1.0 };
+                    let dg = (g * eff_rate).min(room);
+                    let over_w = if stats[s] >= 1200.0 { 0.72 } else { 1.0 };
+                    raw_val += dg * weights[s] * over_w;
+                }
+                let sp_g = (BASE_SP_FAC[f] + sp_bonus[f]) * headcount_mult * te_mult * scen_sp_scale;
+                let base_e = LEVEL_ENERGY[f][lv];
+                let e_delta = if base_e < 0.0 {
+                    base_e * (1.0 - ec_red[f].min(0.45))
+                } else {
+                    base_e + wit_rec
+                };
+
+                let base_fail = if f == 4 {
+                    if energy >= 30.0 {
+                        0.0
+                    } else {
+                        let d = 30.0 - energy;
+                        (d * d * 0.0005).clamp(0.0, 0.45)
+                    }
+                } else if energy >= 50.0 {
+                    0.0
+                } else {
+                    let d = 50.0 - energy;
+                    (d * d * 0.00039).clamp(0.0, 0.99)
+                };
+                let p_fail = (base_fail * fail_keep[f]).clamp(0.0, 0.99);
+
+                let util = raw_val + sp_g * 0.42 + (cnt_unbonded[f] as f64) * bond_incentive + e_delta * 0.28;
+                let ev = (1.0 - p_fail) * util - p_fail * 95.0;
+                if ev > best_ev {
+                    best_ev = ev;
+                    best_f = f;
+                    best_gain = gain;
+                    best_sp = sp_g;
+                    best_ed = e_delta;
+                    best_fail = p_fail;
+                }
+            }
+
+            // Decide between Training, Pal/Group Date, or Rest
+            let should_date = pal_dates_left > 0
+                && energy < 64.0
+                && (energy < 24.0 || best_ev < 26.0);
+            if should_date {
+                energy = (energy + 38.0 + total_event_rec * 0.15).min(100.0);
+                for s in 0..5 {
+                    let rate = if stats[s] >= 1200.0 { 0.50 } else { 1.0 };
+                    stats[s] = (stats[s] + (10.0 + pal_bonus_all) * rate).min(caps[s]);
                 }
                 sp += 28.0;
                 pal_dates_left -= 1;
                 continue;
             }
-            // Prefer Wit if Wit still has room & energy isn't near 0; otherwise Rest
-            if energy >= 8.0 && stats[4] < caps[4] - 35.0 {
-                let wf = &facilities[4];
-                for s in 0..5 {
-                    let g = if stats[s] >= 1200.0 { wf.gain[s] * 0.50 } else { wf.gain[s] };
-                    stats[s] = (stats[s] + g).min(caps[s]);
-                }
-                sp += wf.sp_gain;
-                energy = (energy + wf.energy_delta).min(100.0);
-            } else {
-                energy = (energy + 52.0).min(100.0);
+
+            let should_rest = best_fail > 0.28 || energy < 16.0 || (energy < 34.0 && best_ev < 14.0);
+            if should_rest {
+                energy = (energy + 50.0).min(100.0);
+                continue;
             }
-            continue;
-        }
 
-        // Dynamic marginal stamina weight adjusted by Guts stamina relief
-        let guts_relief = (stats[3] - 500.0).max(0.0) * 0.12;
-        let dyn_req_sta = (req_sta - guts_relief).max(380.0);
-        let sta_deficit = dyn_req_sta - stats[1];
-        let w_sta = if sta_deficit > 200.0 {
-            2.10
-        } else if sta_deficit > 0.0 {
-            1.25 + (sta_deficit / 200.0) * 0.85
-        } else if sta_deficit > -90.0 {
-            0.35
-        } else {
-            0.05
-        };
+            // Execute chosen training click
+            if best_fail > 0.0 && rng.next_f64() < best_fail {
+                energy = (energy - 10.0).clamp(0.0, 100.0);
+                stats[best_f] = (stats[best_f] - 10.0).max(200.0);
+                continue;
+            }
 
-        let weights = [w_spd, w_sta, w_pow, w_gut, w_wit];
-
-        let mut best_f = 0;
-        let mut best_val = f64::NEG_INFINITY;
-        for f in 0..5 {
-            let fm = &facilities[f];
-            let mut val = 0.0;
             for s in 0..5 {
-                let raw = fm.gain[s];
-                if raw <= 0.0 {
-                    continue;
+                if best_gain[s] > 0.0 {
+                    let eff_rate = if stats[s] >= 1200.0 { 0.50 } else { 1.0 };
+                    stats[s] = (stats[s] + best_gain[s] * eff_rate).min(caps[s]);
                 }
-                let room = (caps[s] - stats[s]).max(0.0);
-                // Halving above 1200 applies directly to training gains
-                let eff_rate = if stats[s] >= 1200.0 { 0.50 } else { 1.0 };
-                let dg = (raw * eff_rate).min(room);
-                // Slight taper above 1200 to prevent mindless over-clicking capped stats
-                let over_1200_w = if stats[s] >= 1200.0 { 0.72 } else { 1.0 };
-                val += dg * weights[s] * over_1200_w;
             }
-            val += fm.sp_gain * 0.42;
-            val += fm.energy_delta * 0.30;
-            if val > best_val {
-                best_val = val;
-                best_f = f;
+            sp += best_sp;
+            energy = (energy + best_ed).clamp(0.0, 100.0);
+            if !is_summer {
+                clicks[best_f] = clicks[best_f].saturating_add(1);
+            }
+            for i in 0..n_cards {
+                if card_fac[i] == best_f {
+                    bond[i] = (bond[i] + 7.0).min(100.0);
+                }
+            }
+            train_count += 1;
+
+            // Scenario mechanics triggers
+            if sid == 5 && goddess_interval > 0 && train_count % goddess_interval == 0 {
+                // Grand Masters Goddess Wisdom Burst (+stats on priority facility & secondary, energy, SP)
+                let god_b = if goddess_lb >= 0 { 17.5 } else { 12.0 };
+                for s in [best_f, if best_f == 0 { 2 } else { 0 }] {
+                    let rate = if stats[s] >= 1200.0 { 0.50 } else { 1.0 };
+                    stats[s] = (stats[s] + god_b * rate).min(caps[s]);
+                }
+                energy = (energy + 15.0).min(100.0);
+                sp += 34.0;
+            } else if sid == 2 && !is_junior && train_count % 7 == 0 {
+                // Unity Cup Spirit Burst
+                let rate = if stats[best_f] >= 1200.0 { 0.50 } else { 1.0 };
+                stats[best_f] = (stats[best_f] + unity_burst_stats * rate).min(caps[best_f]);
+                sp += 18.0;
             }
         }
 
-        let chosen = &facilities[best_f];
-        for s in 0..5 {
-            let eff_rate = if stats[s] >= 1200.0 { 0.50 } else { 1.0 };
-            let dg = chosen.gain[s] * eff_rate;
-            stats[s] = (stats[s] + dg).min(caps[s]);
-        }
-        sp += chosen.sp_gain;
-        energy = (energy + chosen.energy_delta).clamp(0.0, 100.0);
+        let qual = stats[0] * w_spd
+            + stats[1] * 0.70
+            + stats[2] * w_pow
+            + stats[3] * w_gut
+            + stats[4] * w_wit
+            + sp * 0.35;
+        outcomes[r_idx] = RolloutOutcome { stats, sp, quality: qual };
     }
+
+    outcomes[..n_roll].sort_unstable_by(|a, b| a.quality.total_cmp(&b.quality));
+
+    let p50 = &outcomes[n_roll / 2];
+    let p75 = &outcomes[(n_roll * 3) / 4];
+
+    // Upper-middle band [50%..82%] represents a realistic good Class 6 career run kept for Team Trials
+    let (lo, hi) = if n_roll == 3 {
+        (1, 3)
+    } else {
+        let l = n_roll / 2;
+        let h = ((n_roll * 82) / 100).max(l + 1).min(n_roll);
+        (l, h)
+    };
+    let band_n = (hi - lo) as f64;
+    let mut avg_stats = [0.0_f64; 5];
+    let mut avg_sp = 0.0_f64;
+    for o in &outcomes[lo..hi] {
+        for s in 0..5 {
+            avg_stats[s] += o.stats[s];
+        }
+        avg_sp += o.sp;
+    }
+    for s in 0..5 {
+        avg_stats[s] /= band_n;
+    }
+    avg_sp /= band_n;
 
     let (sp_min, sp_max) = match sid {
         5 => (1950, 3250),
@@ -548,13 +766,27 @@ pub fn simulate_career(
 
     SimulatedCareerResult {
         stats: [
-            (stats[0].round() as i32).clamp(350, caps[0] as i32),
-            (stats[1].round() as i32).clamp(320, caps[1] as i32),
-            (stats[2].round() as i32).clamp(350, caps[2] as i32),
-            (stats[3].round() as i32).clamp(280, caps[3] as i32),
-            (stats[4].round() as i32).clamp(350, caps[4] as i32),
+            (avg_stats[0].round() as i32).clamp(350, caps[0] as i32),
+            (avg_stats[1].round() as i32).clamp(320, caps[1] as i32),
+            (avg_stats[2].round() as i32).clamp(350, caps[2] as i32),
+            (avg_stats[3].round() as i32).clamp(280, caps[3] as i32),
+            (avg_stats[4].round() as i32).clamp(350, caps[4] as i32),
         ],
-        sp_budget: (sp.round() as i32).clamp(sp_min, sp_max),
+        stats_p50: [
+            (p50.stats[0].round() as i32).clamp(350, caps[0] as i32),
+            (p50.stats[1].round() as i32).clamp(320, caps[1] as i32),
+            (p50.stats[2].round() as i32).clamp(350, caps[2] as i32),
+            (p50.stats[3].round() as i32).clamp(280, caps[3] as i32),
+            (p50.stats[4].round() as i32).clamp(350, caps[4] as i32),
+        ],
+        stats_p75: [
+            (p75.stats[0].round() as i32).clamp(350, caps[0] as i32),
+            (p75.stats[1].round() as i32).clamp(320, caps[1] as i32),
+            (p75.stats[2].round() as i32).clamp(350, caps[2] as i32),
+            (p75.stats[3].round() as i32).clamp(280, caps[3] as i32),
+            (p75.stats[4].round() as i32).clamp(350, caps[4] as i32),
+        ],
+        sp_budget: (avg_sp.round() as i32).clamp(sp_min, sp_max),
         avg_hint_levels: if cards.is_empty() { 0.0 } else { sum_hints / (cards.len() as f64) },
     }
 }
@@ -583,6 +815,8 @@ mod tests {
             race_bonus: 5.0,
             sp_bonus: sp,
             hint_levels: 2.0,
+            hint_freq: 30.0,
+            failure_prot: 0.0,
             stat_bonuses: bonuses,
             init_stats: [20.0; 5],
             energy_cost_red: 0.0,
@@ -627,5 +861,58 @@ mod tests {
         assert!((4400..=5750).contains(&sum_guts), "expected realistic Guts GM stat sum, got {} ({:?})", sum_guts, res_guts.stats);
         assert!(res_guts.stats[3] > res.stats[3] + 200, "Guts deck should significantly raise Guts");
         assert!(res_guts.stats[0] >= 1200 && res_guts.stats[2] >= 1000, "Guts deck should carry Speed & Power");
+    }
+
+    #[test]
+    fn phased_mc_rewards_initial_friendship_and_failure_protection() {
+        let gm = MasterScenario {
+            scenario_id: 5,
+            cap_speed: 1500,
+            cap_stamina: 1400,
+            cap_power: 1500,
+            cap_guts: 1300,
+            cap_wit: 1300,
+            ..Default::default()
+        };
+        let mut deck_high_bond = vec![
+            mk_mlb(30028, 0, 25.0, 15.0, 100.0, 0.0),
+            mk_mlb(30101, 0, 35.0, 10.0, 80.0, 2.0),
+            mk_mlb(30057, 0, 25.0, 10.0, 50.0, 0.0),
+            mk_mlb(30134, 4, 35.0, 20.0, 50.0, 1.0),
+            mk_mlb(30066, 4, 30.0, 10.0, 50.0, 0.0),
+            mk_mlb(30137, 5, 25.0, 0.0, 0.0, 1.0),
+        ];
+        let mut deck_zero_bond = deck_high_bond.clone();
+        for c in &mut deck_high_bond {
+            c.init_friend = 35.0;
+        }
+        for c in &mut deck_zero_bond {
+            c.init_friend = 0.0;
+        }
+        let r_hi = simulate_career_mc(&deck_high_bond, None, 3, [36.0, 0.0, 72.0, 0.0, 0.0], 1, Some(&gm), 0.0, None, 150, 24);
+        let r_lo = simulate_career_mc(&deck_zero_bond, None, 3, [36.0, 0.0, 72.0, 0.0, 0.0], 1, Some(&gm), 0.0, None, 150, 24);
+        let sum_hi: i32 = r_hi.stats.iter().sum();
+        let sum_lo: i32 = r_lo.stats.iter().sum();
+        assert!(sum_hi > sum_lo + 15, "high init_friend ({}) should beat zero init_friend ({})", sum_hi, sum_lo);
+
+        // Failure protection lowers fail chance on low-energy rainbows
+        let mut deck_fp = deck_high_bond.clone();
+        for c in &mut deck_fp {
+            c.failure_prot = 35.0;
+        }
+        let r_fp = simulate_career_mc(&deck_fp, None, 3, [36.0, 0.0, 72.0, 0.0, 0.0], 1, Some(&gm), 0.0, None, 150, 24);
+        assert!(r_fp.stats.iter().sum::<i32>() >= sum_hi, "failure protection should preserve or improve stats");
+
+        // CRN determinism check
+        let r_hi2 = simulate_career_mc(&deck_high_bond, None, 3, [36.0, 0.0, 72.0, 0.0, 0.0], 1, Some(&gm), 0.0, None, 150, 24);
+        assert_eq!(r_hi.stats, r_hi2.stats);
+        assert_eq!(r_hi.sp_budget, r_hi2.sp_budget);
+
+        // High affinity beats zero affinity on inspiration stats
+        let r_aff_hi = simulate_career_mc(&deck_high_bond, None, 3, [108.0, 0.0, 72.0, 0.0, 0.0], 1, Some(&gm), 0.0, None, 220, 32);
+        let r_aff_lo = simulate_career_mc(&deck_high_bond, None, 3, [108.0, 0.0, 72.0, 0.0, 0.0], 1, Some(&gm), 0.0, None, 40, 32);
+        let sum_ah: i32 = r_aff_hi.stats.iter().sum();
+        let sum_al: i32 = r_aff_lo.stats.iter().sum();
+        assert!(sum_ah >= sum_al, "higher affinity ({}) should not lose to lower affinity ({})", sum_ah, sum_al);
     }
 }

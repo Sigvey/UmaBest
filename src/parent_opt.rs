@@ -29,6 +29,89 @@ pub fn get_pink_distance_group_id(cat_index: usize) -> i32 {
     }
 }
 
+pub fn upgrade_steps_from_stars(stars: i32) -> i32 {
+    if stars <= 0 {
+        0
+    } else {
+        (1 + (stars - 1) / 3).min(4)
+    }
+}
+
+/// Official Umamusume April Year 2 & Year 3 Inspiration Distance S probability.
+pub fn compute_distance_s_probability(base_dist_apt: i32, total_dist_pink_stars: i32, combined_affinity: i32) -> f64 {
+    if base_dist_apt >= 8 {
+        return 1.0;
+    }
+    let stars = total_dist_pink_stars.clamp(0, 18);
+    if stars == 0 {
+        return 0.0;
+    }
+    let n3 = stars / 3;
+    let rem = stars % 3;
+    let rem_base = match rem {
+        2 => 0.03,
+        1 => 0.01,
+        _ => 0.0,
+    };
+    let aff_mult = 1.0 + (combined_affinity.max(0) as f64) / 100.0;
+    let p_hit_3 = (0.05 * aff_mult).clamp(0.0, 0.65);
+    let p_hit_rem = (rem_base * aff_mult).clamp(0.0, 0.65);
+    let p_miss = (1.0 - p_hit_3).powi(n3) * (1.0 - p_hit_rem);
+    let p_upgrade_once = (1.0 - p_miss).clamp(0.0, 0.99);
+
+    let start_apt = (base_dist_apt + upgrade_steps_from_stars(stars)).min(7);
+    if start_apt >= 7 {
+        (1.0 - p_miss * p_miss).clamp(0.0, 0.99)
+    } else if start_apt == 6 {
+        (p_upgrade_once * p_upgrade_once).clamp(0.0, 0.99)
+    } else {
+        0.0
+    }
+}
+
+pub fn extract_pink_stars_from_tags(tags: &[String], target_name: &str) -> i32 {
+    let target_low = target_name.to_lowercase();
+    let mut best = 0_i32;
+    for t in tags {
+        if t.to_lowercase().contains(&target_low) {
+            best += count_stars_from_tags(std::slice::from_ref(t));
+        }
+    }
+    best
+}
+
+pub fn estimate_parent_pair_dist_s_prob(
+    trainee: &MasterCard,
+    parents: &ParentPairPlan,
+    cat_index: usize,
+) -> (f64, i32) {
+    let dist_name = get_pink_distance_factor_name(cat_index);
+    let base_dist = trainee.get_distance_aptitude(cat_index);
+    let p1_dist = parents
+        .parent_1
+        .as_ref()
+        .map(|p| extract_pink_stars_from_tags(&p.pink_tags, dist_name))
+        .unwrap_or(0);
+    let p1_aff = parents.parent_1.as_ref().map(|p| p.affinity_to_trainee).unwrap_or(55);
+
+    if let Some(p2) = &parents.selected_rental_parent_2 {
+        let c_dist_id = count_pink_group_stars(&p2.pink_spark_ids, get_pink_distance_group_id(cat_index));
+        let p2_dist = if c_dist_id > 0 {
+            c_dist_id
+        } else {
+            extract_pink_stars_from_tags(&p2.pink_tags, dist_name)
+        };
+        let aff = if p2.combined_affinity > 0 { p2.combined_affinity } else { p1_aff + 75 };
+        let p_s = compute_distance_s_probability(base_dist, p1_dist + p2_dist, aff);
+        (p_s, aff)
+    } else {
+        // Planned build before user fetches specific uma.moe rental: assume typical 6★ rental parent
+        let est_aff = p1_aff + 80;
+        let p_s = compute_distance_s_probability(base_dist, p1_dist + 6, est_aff);
+        (p_s, est_aff)
+    }
+}
+
 pub fn required_stars_for_aptitude(current_rank: i32, target_rank: i32) -> i32 {
     if current_rank >= target_rank {
         return 0;
@@ -162,12 +245,13 @@ pub fn build_parent_plan(
             c.target_pink_stars = if need_surf_stars > 0 { c_surf } else { 0 } + c_dist;
             c.combined_pink_stars = p1_surf + c_surf + p1_dist + c_dist;
 
+            let p_dist_s = compute_distance_s_probability(dist_apt, p1_dist + c_dist, comb_aff);
             let c_white_qual = white_tags_quality(&c.white_tags, c.white_count, cat_index, style_id);
             let mut cs = (comb_aff as f64) * 1.1
                 + c_white_qual * 4.2
                 + (c.win_count as f64) * 2.5
                 + (c_blue as f64) * 14.0
-                + (c_dist as f64) * 18.0;
+                + p_dist_s * 240.0;
             if need_surf_stars > 0 {
                 let rem_s = (need_surf_stars - p1_surf).max(0);
                 cs += (rem_s.min(c_surf) as f64) * 35.0;
@@ -219,6 +303,9 @@ pub fn build_parent_plan(
     } else {
         plan.search_status = i18n::t("parent.status_waiting");
     }
+
+    let (est_p_s, _) = estimate_parent_pair_dist_s_prob(trainee, &plan, cat_index);
+    plan.dist_s_prob_pct = (est_p_s * 100.0).round() as i32;
 
     plan
 }
@@ -451,4 +538,27 @@ fn white_tags_quality(tags: &[String], white_count: i32, cat_index: usize, style
     }
     let rem = (white_count - tags.len() as i32).max(0) as f64;
     weighted + rem * 0.85
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distance_s_probability_scales_with_affinity_and_pink_stars() {
+        let p_mid = compute_distance_s_probability(7, 12, 150);
+        assert!(p_mid > 0.58 && p_mid < 0.74, "expected ~0.656 at 12* Aff 150, got {}", p_mid);
+
+        let p_aff_hi = compute_distance_s_probability(7, 12, 180);
+        let p_aff_lo = compute_distance_s_probability(7, 12, 60);
+        assert!(p_aff_hi > p_mid && p_mid > p_aff_lo, "hi={} mid={} lo={}", p_aff_hi, p_mid, p_aff_lo);
+
+        let p_3 = compute_distance_s_probability(7, 3, 150);
+        assert!(p_mid > p_3 * 2.0, "12* ({}) should strongly exceed 3* ({})", p_mid, p_3);
+
+        // Base C (5) with 2* upgrades only to B at Turn 0, so needs two procs for S
+        let p_c_2 = compute_distance_s_probability(5, 2, 150);
+        let p_a_2 = compute_distance_s_probability(7, 2, 150);
+        assert!(p_a_2 > p_c_2 * 3.0, "base A ({}) vs base C ({})", p_a_2, p_c_2);
+    }
 }

@@ -1,6 +1,7 @@
 /target/
 /cache/
 /umadump/
+/calibration_logs/
 umabest_config.json
 UmaBest.exe
 *.exe

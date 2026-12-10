@@ -14,6 +14,7 @@ mod score_engine;
 mod skill_desc;
 mod skill_eval;
 mod sqlite_native;
+mod telemetry_export;
 mod theme;
 mod training_sim;
 mod ui;

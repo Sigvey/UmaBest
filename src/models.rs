@@ -304,6 +304,45 @@ pub struct ComputedSupportStats {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct CourseSpec {
+    pub course_id: i32,
+    pub track_id: i32,
+    pub distance: i32,
+    pub ground: i32,
+    pub inout: i32,
+    pub turn: i32,
+    pub is_standard_dist: bool,
+    pub target_status_1: i32,
+    pub target_status_2: i32,
+}
+
+pub fn default_course_specs(cat_index: usize) -> Vec<CourseSpec> {
+    let dists: &[i32] = match cat_index {
+        0 => &[1200, 1400],
+        1 => &[1600, 1800],
+        2 => &[2000, 2200, 2400],
+        3 => &[2500, 2600, 3000, 3200, 3600],
+        _ => &[1600, 1700, 1800],
+    };
+    let ground = if cat_index == 4 { 2 } else { 1 };
+    dists
+        .iter()
+        .enumerate()
+        .map(|(i, &d)| CourseSpec {
+            course_id: (cat_index as i32) * 100 + (i as i32),
+            track_id: if cat_index == 4 { 10101 } else { 10006 },
+            distance: d,
+            ground,
+            inout: 1,
+            turn: if i % 2 == 0 { 1 } else { 2 },
+            is_standard_dist: d % 400 == 0,
+            target_status_1: 0,
+            target_status_2: 0,
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct TrackPoolStats {
     pub total_courses: i32,
     pub right_ratio: f64,
@@ -312,6 +351,7 @@ pub struct TrackPoolStats {
     pub standard_dist_ratio: f64,
     pub track_ratios: HashMap<i32, f64>,
     pub avg_distance: f64,
+    pub courses: Vec<CourseSpec>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -644,6 +684,8 @@ pub struct RecommendedSkillItem {
     pub group_id: i32,
     pub is_locked: bool,
     pub is_own_unique: bool,
+    /// 0 = hint/other, 1 = support event, 2 = awakening/evolved, 3 = parent unique
+    pub source_kind: u8,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -667,6 +709,8 @@ pub struct DeckCardEntry {
     pub race_bonus: i32,
     pub skill_point_bonus: i32,
     pub hint_levels: i32,
+    pub hint_freq: i32,
+    pub failure_protection: i32,
     pub init_friendship: i32,
     pub init_stats_sum: i32,
     pub energy_cost_red: i32,
@@ -696,6 +740,8 @@ pub struct SupportDeckPlan {
     pub is_previous_scenario: bool,
     pub scenario_bonus_summary: String,
     pub total_race_bonus: i32,
+    pub recommended_blue_sparks: String,
+    pub recommended_blue_array: [f64; 5],
 }
 
 #[derive(Clone, Debug, Default)]
@@ -796,6 +842,7 @@ pub struct ParentPairPlan {
     pub uma_moe_candidates: Vec<UmaMoeCandidate>,
     pub selected_rental_parent_2: Option<UmaMoeCandidate>,
     pub search_status: String,
+    pub dist_s_prob_pct: i32,
 }
 
 #[derive(Clone, Debug, Default)]

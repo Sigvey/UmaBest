@@ -508,17 +508,34 @@ pub fn load_master_db(configured_path: &str, app_dir: &Path) -> MasterData {
         },
     );
 
-    let mut course_rows: Vec<(i32, i32, i32, i32)> = Vec::new();
+    let mut course_status_map: HashMap<i32, (i32, i32)> = HashMap::new();
     api.query(
         db,
-        "SELECT race_track_id, distance, ground, turn FROM race_course_set",
+        "SELECT course_set_status_id, target_status_1, target_status_2 FROM race_course_set_status",
         |sq, stmt| {
-            course_rows.push((
-                sq.col_int(stmt, 0),
-                sq.col_int(stmt, 1),
-                sq.col_int(stmt, 2),
-                sq.col_int(stmt, 3),
-            ));
+            course_status_map.insert(sq.col_int(stmt, 0), (sq.col_int(stmt, 1), sq.col_int(stmt, 2)));
+        },
+    );
+
+    let mut course_rows: Vec<CourseSpec> = Vec::new();
+    api.query(
+        db,
+        "SELECT id, race_track_id, distance, ground, inout, turn, course_set_status_id FROM race_course_set",
+        |sq, stmt| {
+            let status_id = sq.col_int(stmt, 6);
+            let (ts1, ts2) = course_status_map.get(&status_id).copied().unwrap_or((0, 0));
+            let dist = sq.col_int(stmt, 2);
+            course_rows.push(CourseSpec {
+                course_id: sq.col_int(stmt, 0),
+                track_id: sq.col_int(stmt, 1),
+                distance: dist,
+                ground: sq.col_int(stmt, 3),
+                inout: sq.col_int(stmt, 4),
+                turn: sq.col_int(stmt, 5),
+                is_standard_dist: dist % 400 == 0,
+                target_status_1: ts1,
+                target_status_2: ts2,
+            });
         },
     );
 
@@ -829,30 +846,47 @@ fn compute_skill_sp_chains(data: &mut MasterData) {
     }
 }
 
-fn compute_track_pools(data: &mut MasterData, rows: &[(i32, i32, i32, i32)]) {
-    let mut buckets: [Vec<(i32, i32, i32)>; 5] = Default::default();
-    let mut dirt_all: Vec<(i32, i32, i32)> = Vec::new();
-    for &(track_id, dist, ground, turn) in rows {
-        if ground == 1 {
-            let cat = if dist <= 1400 {
+fn compute_track_pools(data: &mut MasterData, rows: &[CourseSpec]) {
+    let mut tt_buckets: [Vec<CourseSpec>; 5] = Default::default();
+    let mut all_buckets: [Vec<CourseSpec>; 5] = Default::default();
+    let mut tt_dirt_all: Vec<CourseSpec> = Vec::new();
+    let mut dirt_all: Vec<CourseSpec> = Vec::new();
+
+    for c in rows {
+        let is_jra_turf = c.ground == 1 && (10001..=10010).contains(&c.track_id);
+        let is_tt_dirt = c.ground == 2 && ((10001..=10010).contains(&c.track_id) || c.track_id == 10101);
+        if c.ground == 1 {
+            let cat = if c.distance <= 1400 {
                 0
-            } else if dist <= 1800 {
+            } else if c.distance <= 1800 {
                 1
-            } else if dist <= 2400 {
+            } else if c.distance <= 2400 {
                 2
             } else {
                 3
             };
-            buckets[cat].push((track_id, dist, turn));
-        } else if ground == 2 {
-            dirt_all.push((track_id, dist, turn));
-            if (1500..=1900).contains(&dist) {
-                buckets[4].push((track_id, dist, turn));
+            all_buckets[cat].push(c.clone());
+            if is_jra_turf {
+                tt_buckets[cat].push(c.clone());
+            }
+        } else if c.ground == 2 {
+            dirt_all.push(c.clone());
+            if is_tt_dirt {
+                tt_dirt_all.push(c.clone());
+            }
+            if (1500..=1900).contains(&c.distance) {
+                all_buckets[4].push(c.clone());
+                if is_tt_dirt {
+                    tt_buckets[4].push(c.clone());
+                }
             }
         }
     }
-    if buckets[4].is_empty() {
-        buckets[4] = dirt_all;
+    if tt_buckets[4].is_empty() {
+        tt_buckets[4] = tt_dirt_all;
+    }
+    if all_buckets[4].is_empty() {
+        all_buckets[4] = dirt_all;
     }
 
     let defaults = [
@@ -864,7 +898,11 @@ fn compute_track_pools(data: &mut MasterData, rows: &[(i32, i32, i32, i32)]) {
     ];
 
     for cat in 0..5 {
-        let list = &buckets[cat];
+        let list = if !tt_buckets[cat].is_empty() {
+            &tt_buckets[cat]
+        } else {
+            &all_buckets[cat]
+        };
         if list.is_empty() {
             let (r, l, s, std_r, avg_d) = defaults[cat];
             data.track_pools[cat] = TrackPoolStats {
@@ -875,6 +913,7 @@ fn compute_track_pools(data: &mut MasterData, rows: &[(i32, i32, i32, i32)]) {
                 standard_dist_ratio: std_r,
                 track_ratios: HashMap::new(),
                 avg_distance: avg_d,
+                courses: Vec::new(),
             };
             continue;
         }
@@ -885,19 +924,19 @@ fn compute_track_pools(data: &mut MasterData, rows: &[(i32, i32, i32, i32)]) {
         let mut std_cnt = 0;
         let mut dist_sum = 0_i64;
         let mut track_counts: HashMap<i32, i32> = HashMap::new();
-        for &(tid, dist, turn) in list {
-            if turn == 1 {
+        for c in list {
+            if c.turn == 1 {
                 right_cnt += 1;
-            } else if turn == 2 {
+            } else if c.turn == 2 {
                 left_cnt += 1;
-            } else if turn == 4 {
+            } else if c.turn == 4 {
                 straight_cnt += 1;
             }
-            if dist % 400 == 0 {
+            if c.is_standard_dist {
                 std_cnt += 1;
             }
-            dist_sum += dist as i64;
-            *track_counts.entry(tid).or_insert(0) += 1;
+            dist_sum += c.distance as i64;
+            *track_counts.entry(c.track_id).or_insert(0) += 1;
         }
         let track_ratios = track_counts
             .into_iter()
@@ -911,6 +950,7 @@ fn compute_track_pools(data: &mut MasterData, rows: &[(i32, i32, i32, i32)]) {
             standard_dist_ratio: (std_cnt as f64) / n,
             track_ratios,
             avg_distance: (dist_sum as f64) / n,
+            courses: list.clone(),
         };
     }
 }

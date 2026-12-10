@@ -1,19 +1,41 @@
 use crate::i18n;
 use crate::master_db::compute_support_effects;
 use crate::models::*;
-use crate::score_engine::{compute_runner_score, estimate_runner_rank_score};
+use crate::score_engine::{
+    compute_base_tt_from_aggregates, compute_course_pool_stamina_survival,
+    estimate_pool_required_stamina, estimate_runner_rank_score_fast, precompute_skill_rank_grade,
+};
 use crate::skill_desc::populate_skill_item;
-use crate::skill_eval::{evaluate_skill_default, SkillEvaluation};
-use crate::training_sim::{simulate_career, SimCard};
+use crate::skill_eval::{
+    canonical_skill_group_id, evaluate_skill_default, expected_skill_sp_cost,
+    skill_hint_hit_prob, SkillEvaluation,
+};
+use crate::training_sim::{simulate_career_mc, SimCard};
 use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Default)]
+pub struct CompactSkill {
+    pub skill_id: i32,
+    pub canon_group_id: i32,
+    pub is_native_unique: bool,
+    pub is_concentration: bool,
+    pub is_recovery: bool,
+    pub base_trigger_pts: f64,
+    pub effective_proc_prob: f64,
+    pub race_perf_bonus: f64,
+    pub recovery_hp_pct: f64,
+    pub rank_grade_value: i32,
+    pub eff_sp_cost: i32,
+}
 
 #[derive(Clone)]
 pub struct PreparedSupportCard {
     pub entry: DeckCardEntry,
     pub sim: SimCard,
     pub intrinsic_power: f64,
-    pub compat_skills: Vec<SkillEvaluation>,
+    pub compact_skills: Vec<CompactSkill>,
     pub recovery_power: f64,
+    pub recovery_hp_pct: f64,
     pub is_scen_link: bool,
 }
 
@@ -27,6 +49,7 @@ pub struct SupportDeckOptimizer<'a> {
     master: &'a MasterData,
     borrow_pool: Vec<&'a MasterSupportCard>,
     borrow_mlb_stats: HashMap<i32, ComputedSupportStats>,
+    marginal_rank_weight: f64,
 }
 
 impl<'a> SupportDeckOptimizer<'a> {
@@ -43,7 +66,12 @@ impl<'a> SupportDeckOptimizer<'a> {
             master,
             borrow_pool,
             borrow_mlb_stats,
+            marginal_rank_weight: 0.12,
         }
+    }
+
+    pub fn set_marginal_rank_weight(&mut self, weight: f64) {
+        self.marginal_rank_weight = weight.clamp(0.015, 0.35);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -97,7 +125,7 @@ impl<'a> SupportDeckOptimizer<'a> {
         let borrow_shortlist = build_equal_footing_borrow_shortlist(&base_pool_ref.borrow, trainee_chara, if thorough { 3 } else { 2 });
 
         let trainee_skill_evals = collect_trainee_compat_skills(self.master, trainee, cat_index, style_id);
-        let default_blue_sparks = default_sparks_for_cat(cat_index);
+        let mut eval_memo: HashMap<u64, f64> = HashMap::with_capacity(512);
 
         let mut global_best_obj = f64::NEG_INFINITY;
         let mut global_best_owned: Vec<usize> = Vec::new();
@@ -113,14 +141,17 @@ impl<'a> SupportDeckOptimizer<'a> {
                     seed,
                     &owned_shortlist,
                     None,
+                    usize::MAX,
                     trainee,
                     trainee_rarity,
-                    default_blue_sparks,
+                    None,
                     cat_index,
                     style_id,
                     resolved_scen,
                     &trainee_skill_evals,
                     thorough,
+                    3,
+                    &mut eval_memo,
                 );
                 if obj > global_best_obj {
                     global_best_obj = obj;
@@ -141,14 +172,17 @@ impl<'a> SupportDeckOptimizer<'a> {
                         seed,
                         &owned_shortlist,
                         Some(b_card),
+                        b_idx,
                         trainee,
                         trainee_rarity,
-                        default_blue_sparks,
+                        None,
                         cat_index,
                         style_id,
                         resolved_scen,
                         &trainee_skill_evals,
                         false,
+                        3,
+                        &mut eval_memo,
                     );
                     if best_for_borrow.as_ref().is_none_or(|b| obj > b.1) {
                         best_for_borrow = Some((deck_idx, obj));
@@ -161,13 +195,17 @@ impl<'a> SupportDeckOptimizer<'a> {
                             obj,
                             &owned_shortlist,
                             Some(b_card),
+                            b_idx,
                             trainee,
                             trainee_rarity,
-                            default_blue_sparks,
+                            None,
                             cat_index,
                             style_id,
                             resolved_scen,
                             &trainee_skill_evals,
+                            3,
+                            0,
+                            &mut eval_memo,
                         );
                     }
                     if obj > global_best_obj {
@@ -175,6 +213,35 @@ impl<'a> SupportDeckOptimizer<'a> {
                         global_best_owned = deck_idx;
                         global_best_borrow = Some(b_idx);
                     }
+                }
+            }
+        }
+
+        // Joint 4-profile blue-spark polish on the winning deck
+        let profiles = candidate_blue_spark_profiles(cat_index);
+        let mut best_spark_label = profiles[0].0.to_string();
+        let mut best_spark_arr = profiles[0].1;
+        if !global_best_owned.is_empty() {
+            let b_ref = global_best_borrow.map(|bi| &base_pool_ref.borrow[bi]);
+            let mut best_sp_obj = f64::NEG_INFINITY;
+            for &(lbl, arr) in &profiles {
+                let obj = self.evaluate_deck_objective(
+                    &global_best_owned,
+                    &owned_shortlist,
+                    b_ref,
+                    trainee,
+                    trainee_rarity,
+                    Some(arr),
+                    cat_index,
+                    style_id,
+                    resolved_scen,
+                    &trainee_skill_evals,
+                    24,
+                );
+                if obj > best_sp_obj {
+                    best_sp_obj = obj;
+                    best_spark_label = lbl.to_string();
+                    best_spark_arr = arr;
                 }
             }
         }
@@ -274,7 +341,35 @@ impl<'a> SupportDeckOptimizer<'a> {
         plan.deck_score = (total_score * 10.0).round() / 10.0;
         plan.deck_pattern = pat.join(" / ");
         plan.scenario_bonus_summary = bonus_notes.join(" · ");
+        plan.recommended_blue_sparks = best_spark_label;
+        plan.recommended_blue_array = best_spark_arr;
         plan
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_memoized(
+        &self,
+        cur: &[usize],
+        owned: &[&PreparedSupportCard],
+        borrow: Option<&PreparedSupportCard>,
+        borrow_key: usize,
+        trainee: Option<&MasterCard>,
+        trainee_rarity: i32,
+        blue_sparks_opt: Option<[f64; 5]>,
+        cat_index: usize,
+        style_id: i32,
+        scen: Option<&MasterScenario>,
+        trainee_skills: &[CompactSkill],
+        rollouts: usize,
+        memo: &mut HashMap<u64, f64>,
+    ) -> f64 {
+        let key = deck_memo_key(cur, borrow_key);
+        if let Some(&v) = memo.get(&key) {
+            return v;
+        }
+        let v = self.evaluate_deck_objective(cur, owned, borrow, trainee, trainee_rarity, blue_sparks_opt, cat_index, style_id, scen, trainee_skills, rollouts);
+        memo.insert(key, v);
+        v
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -283,16 +378,19 @@ impl<'a> SupportDeckOptimizer<'a> {
         mut cur: Vec<usize>,
         owned: &[&PreparedSupportCard],
         borrow: Option<&PreparedSupportCard>,
+        borrow_key: usize,
         trainee: Option<&MasterCard>,
         trainee_rarity: i32,
-        blue_sparks: [f64; 5],
+        blue_sparks_opt: Option<[f64; 5]>,
         cat_index: usize,
         style_id: i32,
         scen: Option<&MasterScenario>,
-        trainee_skills: &[SkillEvaluation],
+        trainee_skills: &[CompactSkill],
         do_2swap: bool,
+        rollouts: usize,
+        memo: &mut HashMap<u64, f64>,
     ) -> (Vec<usize>, f64) {
-        let mut cur_obj = self.evaluate_deck_objective(&cur, owned, borrow, trainee, trainee_rarity, blue_sparks, cat_index, style_id, scen, trainee_skills);
+        let mut cur_obj = self.eval_memoized(&cur, owned, borrow, borrow_key, trainee, trainee_rarity, blue_sparks_opt, cat_index, style_id, scen, trainee_skills, rollouts, memo);
         let trainee_chara = trainee.map(|t| t.chara_id).unwrap_or(0);
         let borrow_chara = borrow.map(|b| b.entry.chara_id).unwrap_or(0);
 
@@ -320,7 +418,7 @@ impl<'a> SupportDeckOptimizer<'a> {
                         continue;
                     }
                     cur[pos] = cand_idx;
-                    let obj = self.evaluate_deck_objective(&cur, owned, borrow, trainee, trainee_rarity, blue_sparks, cat_index, style_id, scen, trainee_skills);
+                    let obj = self.eval_memoized(&cur, owned, borrow, borrow_key, trainee, trainee_rarity, blue_sparks_opt, cat_index, style_id, scen, trainee_skills, rollouts, memo);
                     if obj > best_swap_obj + 2.0 {
                         best_swap_obj = obj;
                         best_swap = cand_idx;
@@ -338,7 +436,7 @@ impl<'a> SupportDeckOptimizer<'a> {
         }
 
         if do_2swap {
-            (cur, cur_obj) = self.run_2swap(cur, cur_obj, owned, borrow, trainee, trainee_rarity, blue_sparks, cat_index, style_id, scen, trainee_skills);
+            (cur, cur_obj) = self.run_2swap(cur, cur_obj, owned, borrow, borrow_key, trainee, trainee_rarity, blue_sparks_opt, cat_index, style_id, scen, trainee_skills, rollouts, 0, memo);
         }
 
         (cur, cur_obj)
@@ -351,24 +449,28 @@ impl<'a> SupportDeckOptimizer<'a> {
         mut cur_obj: f64,
         owned: &[&PreparedSupportCard],
         borrow: Option<&PreparedSupportCard>,
+        borrow_key: usize,
         trainee: Option<&MasterCard>,
         trainee_rarity: i32,
-        blue_sparks: [f64; 5],
+        blue_sparks_opt: Option<[f64; 5]>,
         cat_index: usize,
         style_id: i32,
         scen: Option<&MasterScenario>,
-        trainee_skills: &[SkillEvaluation],
+        trainee_skills: &[CompactSkill],
+        rollouts: usize,
+        depth: usize,
+        memo: &mut HashMap<u64, f64>,
     ) -> (Vec<usize>, f64) {
-        if cur.len() < 5 || owned.len() < 7 {
+        if depth >= 3 || cur.len() < 5 || owned.len() < 7 {
             return (cur, cur_obj);
         }
         let trainee_chara = trainee.map(|t| t.chara_id).unwrap_or(0);
         let borrow_chara = borrow.map(|b| b.entry.chara_id).unwrap_or(0);
 
-        // Candidate pairs from unused shortlist cards (especially same-type pairs for rainbow synergy!)
+        // Candidate pairs from unused shortlist cards (prioritizing same-type pairs for rainbow synergy)
         let mut unused: Vec<usize> = (0..owned.len()).filter(|i| !cur.contains(i)).collect();
         unused.sort_by(|&a, &b| owned[b].intrinsic_power.total_cmp(&owned[a].intrinsic_power));
-        unused.truncate(12);
+        unused.truncate(8);
 
         let mut pairs: Vec<(usize, usize)> = Vec::new();
         for i in 0..unused.len() {
@@ -380,13 +482,27 @@ impl<'a> SupportDeckOptimizer<'a> {
                 if ci > 0 && ci == cj {
                     continue;
                 }
-                // Include all same-type pairs (Guts+Guts, Speed+Speed, Wit+Wit, etc.) + top mixed pairs
-                if owned[ui].sim.type_idx == owned[uj].sim.type_idx || pairs.len() < 28 {
+                if owned[ui].sim.type_idx == owned[uj].sim.type_idx {
                     pairs.push((ui, uj));
                 }
             }
         }
-        pairs.truncate(36);
+        for i in 0..unused.len() {
+            for j in (i + 1)..unused.len() {
+                if pairs.len() >= 16 {
+                    break;
+                }
+                let ui = unused[i];
+                let uj = unused[j];
+                let ci = owned[ui].entry.chara_id;
+                let cj = owned[uj].entry.chara_id;
+                if (ci > 0 && ci == cj) || owned[ui].sim.type_idx == owned[uj].sim.type_idx {
+                    continue;
+                }
+                pairs.push((ui, uj));
+            }
+        }
+        pairs.truncate(16);
 
         for p1 in 0..cur.len() {
             for p2 in (p1 + 1)..cur.len() {
@@ -408,10 +524,10 @@ impl<'a> SupportDeckOptimizer<'a> {
                     }
                     cur[p1] = n1;
                     cur[p2] = n2;
-                    let obj = self.evaluate_deck_objective(&cur, owned, borrow, trainee, trainee_rarity, blue_sparks, cat_index, style_id, scen, trainee_skills);
+                    let obj = self.eval_memoized(&cur, owned, borrow, borrow_key, trainee, trainee_rarity, blue_sparks_opt, cat_index, style_id, scen, trainee_skills, rollouts, memo);
                     if obj > cur_obj + 8.0 {
                         cur_obj = obj;
-                        return self.run_2swap(cur, cur_obj, owned, borrow, trainee, trainee_rarity, blue_sparks, cat_index, style_id, scen, trainee_skills);
+                        return self.run_2swap(cur, cur_obj, owned, borrow, borrow_key, trainee, trainee_rarity, blue_sparks_opt, cat_index, style_id, scen, trainee_skills, rollouts, depth + 1, memo);
                     }
                 }
                 cur[p1] = orig1;
@@ -429,80 +545,257 @@ impl<'a> SupportDeckOptimizer<'a> {
         borrow: Option<&PreparedSupportCard>,
         trainee: Option<&MasterCard>,
         trainee_rarity: i32,
-        blue_sparks: [f64; 5],
+        blue_sparks_opt: Option<[f64; 5]>,
         cat_index: usize,
         style_id: i32,
         scen: Option<&MasterScenario>,
-        trainee_skills: &[SkillEvaluation],
+        trainee_skills: &[CompactSkill],
+        rollouts: usize,
     ) -> f64 {
-        let mut sim_cards: Vec<SimCard> = Vec::with_capacity(6);
+        let mut sim_cards = [SimCard::default(); 6];
+        let mut sim_len = 0_usize;
         let mut rec_power = 0.0;
+        let mut rec_hp_pct = 0.0;
         let mut scen_link_bonus = 0.0;
         for &i in owned_idx {
             let p = owned[i];
-            sim_cards.push(p.sim);
+            if sim_len < 6 {
+                sim_cards[sim_len] = p.sim;
+                sim_len += 1;
+            }
             rec_power += p.recovery_power;
+            rec_hp_pct += p.recovery_hp_pct;
             if p.is_scen_link {
                 scen_link_bonus += 45.0;
             }
         }
         if let Some(b) = borrow {
-            sim_cards.push(b.sim);
+            if sim_len < 6 {
+                sim_cards[sim_len] = b.sim;
+                sim_len += 1;
+            }
             rec_power += b.recovery_power;
+            rec_hp_pct += b.recovery_hp_pct;
             if b.is_scen_link {
                 scen_link_bonus += 45.0;
             }
         }
 
-        let sim_res = simulate_career(&sim_cards, trainee, trainee_rarity, blue_sparks, cat_index, scen, rec_power);
+        let blue_sparks = blue_sparks_opt.unwrap_or_else(|| select_complementary_blue_sparks(&sim_cards[..sim_len], cat_index));
 
-        // Fast SP-knapsack over compatible skills of these 6 cards + trainee skills
-        let hint_disc = if sim_res.avg_hint_levels >= 3.5 {
-            0.70
-        } else if sim_res.avg_hint_levels >= 2.0 {
-            0.78
-        } else {
-            0.86
-        };
-        let mut skill_cands: Vec<&SkillEvaluation> = Vec::with_capacity(48);
-        for se in trainee_skills {
-            skill_cands.push(se);
+        let pool = &self.master.track_pools[cat_index.min(4)];
+        let target_spd = scen.map(|s| s.cap_speed).unwrap_or(1500);
+        let target_sta = Some(estimate_pool_required_stamina(
+            pool,
+            cat_index,
+            style_id,
+            target_spd,
+            620,
+            rec_hp_pct.clamp(0.0, 0.25),
+        ));
+        let sim_res = simulate_career_mc(
+            &sim_cards[..sim_len],
+            trainee,
+            trainee_rarity,
+            blue_sparks,
+            cat_index,
+            scen,
+            rec_power,
+            target_sta,
+            135,
+            rollouts,
+        );
+
+        let est_dist_s_prob = 0.35;
+        let (_, unrecovered_deficit) = compute_course_pool_stamina_survival(
+            pool,
+            cat_index,
+            style_id,
+            7,
+            est_dist_s_prob,
+            sim_res.stats[0],
+            sim_res.stats[1],
+            sim_res.stats[3],
+            sim_res.stats[4],
+            0.0,
+        );
+
+        // Zero-allocation skill gather, dedup, and stack 0-1 MCKP DP
+        let mut buf = [CompactSkill::default(); 96];
+        let mut n_raw = 0_usize;
+        for &cs in trainee_skills {
+            if n_raw < 96 {
+                buf[n_raw] = cs;
+                n_raw += 1;
+            }
         }
         for &i in owned_idx {
-            for se in &owned[i].compat_skills {
-                skill_cands.push(se);
+            for &cs in &owned[i].compact_skills {
+                if n_raw < 96 {
+                    buf[n_raw] = cs;
+                    n_raw += 1;
+                }
             }
         }
         if let Some(b) = borrow {
-            for se in &b.compat_skills {
-                skill_cands.push(se);
+            for &cs in &b.compact_skills {
+                if n_raw < 96 {
+                    buf[n_raw] = cs;
+                    n_raw += 1;
+                }
             }
         }
-        skill_cands.sort_by(|a, b| b.tt_per_100_sp.total_cmp(&a.tt_per_100_sp));
 
-        let mut chosen_evals: Vec<SkillEvaluation> = Vec::with_capacity(20);
-        let mut seen_ids: HashSet<i32> = HashSet::new();
-        let mut spent = 0_i32;
-        for se in skill_cands {
-            if !seen_ids.insert(se.skill_id) {
-                continue;
+        buf[..n_raw].sort_unstable_by(|a, b| {
+            a.canon_group_id
+                .cmp(&b.canon_group_id)
+                .then_with(|| a.skill_id.cmp(&b.skill_id))
+                .then_with(|| a.eff_sp_cost.cmp(&b.eff_sp_cost))
+        });
+
+        // In-place dedup by skill_id with multi-card hint overlap discount
+        let mut n = 0_usize;
+        for i in 0..n_raw {
+            if n > 0 && buf[i].skill_id == buf[n - 1].skill_id {
+                if !buf[n - 1].is_native_unique {
+                    buf[n - 1].eff_sp_cost = ((buf[n - 1].eff_sp_cost as f64) * 0.92).round().max(50.0) as i32;
+                }
+            } else {
+                buf[n] = buf[i];
+                n += 1;
             }
-            if se.is_native_unique {
-                chosen_evals.push(se.clone());
-                continue;
-            }
-            if se.is_sp_trap {
-                continue;
-            }
-            let cost = ((se.total_sp_cost.max(100) as f64) * hint_disc).round() as i32;
-            if spent + cost > sim_res.sp_budget {
-                continue;
-            }
-            spent += cost;
-            chosen_evals.push(se.clone());
         }
 
-        let has_conc = chosen_evals.iter().any(|e| e.is_concentration);
+        let mut skill_pts = 0.0_f64;
+        let mut race_perf = 0.0_f64;
+        let mut recovery_hp_pct = 0.0_f64;
+        let mut has_conc = false;
+        let mut skill_grade_sum = 0_i32;
+
+        let mut occ_groups = [0_i32; 8];
+        let mut occ_len = 0_usize;
+        for i in 0..n {
+            let s = buf[i];
+            if s.is_native_unique {
+                skill_pts += s.base_trigger_pts * s.effective_proc_prob;
+                race_perf += s.race_perf_bonus * s.effective_proc_prob;
+                if s.is_concentration {
+                    has_conc = true;
+                }
+                if s.is_recovery {
+                    let hp = if s.recovery_hp_pct > 0.0 { s.recovery_hp_pct } else { 0.035 };
+                    recovery_hp_pct += hp * s.effective_proc_prob;
+                }
+                if occ_len < 8 {
+                    occ_groups[occ_len] = s.canon_group_id;
+                    occ_len += 1;
+                }
+            }
+        }
+
+        const STEP: i32 = 25;
+        const MAX_CAP: usize = 120;
+        const MAX_GROUPS: usize = 48;
+        let usable_sp = ((sim_res.sp_budget as f64) * 0.80).round() as i32;
+        let cap = (usable_sp.max(0) / STEP).clamp(0, MAX_CAP as i32) as usize;
+
+        if cap > 0 && n > 0 {
+            let mut dp = [0.0_f64; MAX_CAP + 1];
+            let mut choices = [[-1_i8; MAX_CAP + 1]; MAX_GROUPS];
+            let mut grp_cws = [[0_usize; 8]; MAX_GROUPS];
+            let mut n_groups = 0_usize;
+
+            let mut idx = 0_usize;
+            while idx < n && n_groups < MAX_GROUPS {
+                let gid = buf[idx].canon_group_id;
+                let start = idx;
+                while idx < n && buf[idx].canon_group_id == gid {
+                    idx += 1;
+                }
+                let end = idx;
+                if occ_groups[..occ_len].contains(&gid) {
+                    continue;
+                }
+
+                // Collect valid options for this group (up to 8)
+                let mut opts: [(usize, f64, usize); 8] = [(0, 0.0, 0); 8];
+                let mut k_cnt = 0_usize;
+                for pos in start..end {
+                    let s = buf[pos];
+                    if s.is_native_unique || s.eff_sp_cost <= 0 || s.eff_sp_cost > usable_sp {
+                        continue;
+                    }
+                    let cw = ((s.eff_sp_cost + STEP - 1) / STEP) as usize;
+                    if cw == 0 || cw > cap {
+                        continue;
+                    }
+                    let rec_bonus = if s.is_recovery && unrecovered_deficit > 0.01 {
+                        let cov = ((s.recovery_hp_pct * s.effective_proc_prob) / unrecovered_deficit).min(1.0);
+                        cov * unrecovered_deficit * 3200.0
+                    } else {
+                        0.0
+                    };
+                    let val = s.base_trigger_pts * s.effective_proc_prob
+                        + s.race_perf_bonus * s.effective_proc_prob * 0.28
+                        + rec_bonus;
+                    if val > 0.0 && k_cnt < 8 {
+                        opts[k_cnt] = (pos, val, cw);
+                        k_cnt += 1;
+                    }
+                }
+                if k_cnt == 0 {
+                    continue;
+                }
+
+                let g = n_groups;
+                if k_cnt == 1 {
+                    let (pos, val, cw) = opts[0];
+                    grp_cws[g][0] = pos;
+                    for w in (cw..=cap).rev() {
+                        let cand_v = dp[w - cw] + val;
+                        if cand_v > dp[w] + 1e-9 {
+                            dp[w] = cand_v;
+                            choices[g][w] = 0;
+                        }
+                    }
+                } else {
+                    let prev_dp = dp;
+                    for k in 0..k_cnt {
+                        let (pos, val, cw) = opts[k];
+                        grp_cws[g][k] = pos;
+                        for w in cw..=cap {
+                            let cand_v = prev_dp[w - cw] + val;
+                            if cand_v > dp[w] + 1e-9 {
+                                dp[w] = cand_v;
+                                choices[g][w] = k as i8;
+                            }
+                        }
+                    }
+                }
+                n_groups += 1;
+            }
+
+            let mut w = cap;
+            for g in (0..n_groups).rev() {
+                let k = choices[g][w];
+                if k >= 0 {
+                    let s = buf[grp_cws[g][k as usize]];
+                    let cw = ((s.eff_sp_cost + STEP - 1) / STEP) as usize;
+                    w = w.saturating_sub(cw);
+                    skill_pts += s.base_trigger_pts * s.effective_proc_prob;
+                    race_perf += s.race_perf_bonus * s.effective_proc_prob;
+                    if s.is_concentration {
+                        has_conc = true;
+                    }
+                    if s.is_recovery {
+                        let hp = if s.recovery_hp_pct > 0.0 { s.recovery_hp_pct } else { 0.015 };
+                        recovery_hp_pct += hp * s.effective_proc_prob;
+                    }
+                    skill_grade_sum += s.rank_grade_value;
+                }
+            }
+        }
+
         let (surf_apt, dist_apt, st_apt) = if let Some(mc) = trainee {
             (
                 mc.get_surface_aptitude(cat_index).max(7),
@@ -513,36 +806,35 @@ impl<'a> SupportDeckOptimizer<'a> {
             (7, 7, 7)
         };
 
-        let bd = compute_runner_score(
+        let (base_total, _, _, _, _) = compute_base_tt_from_aggregates(
+            pool,
             cat_index,
             style_id,
             surf_apt,
             dist_apt,
+            est_dist_s_prob,
             st_apt,
             sim_res.stats[0],
             sim_res.stats[1],
             sim_res.stats[2],
             sim_res.stats[3],
             sim_res.stats[4],
-            &chosen_evals,
+            skill_pts,
+            recovery_hp_pct,
+            race_perf,
             has_conc,
             false,
-            false,
-            1.0,
-            0.0,
-            0.0,
         );
 
-        let mut stat_map = HashMap::new();
-        stat_map.insert("Speed".into(), sim_res.stats[0]);
-        stat_map.insert("Stamina".into(), sim_res.stats[1]);
-        stat_map.insert("Power".into(), sim_res.stats[2]);
-        stat_map.insert("Guts".into(), sim_res.stats[3]);
-        stat_map.insert("Wit".into(), sim_res.stats[4]);
-        let rank_score = estimate_runner_rank_score(self.master, &stat_map, &chosen_evals, trainee_rarity, trainee_rarity.max(3));
+        let rank_score = estimate_runner_rank_score_fast(
+            sim_res.stats,
+            skill_grade_sum,
+            trainee_rarity,
+            if trainee_rarity >= 3 { 6 } else { 5 },
+        );
 
         let friend_nudge = if borrow.is_some_and(|b| b.entry.borrow_in_friends) { 60.0 } else { 0.0 };
-        bd.base_total_pts + (rank_score as f64) * 0.08 + scen_link_bonus + friend_nudge
+        base_total + (rank_score as f64) * self.marginal_rank_weight + scen_link_bonus + friend_nudge
     }
 
     fn build_base_pool(
@@ -626,10 +918,12 @@ impl<'a> SupportDeckOptimizer<'a> {
         }
 
         // Precompute compatible skill list and value purely from GameTora events + master.mdb hints
-        let mut compat_skills: Vec<SkillEvaluation> = Vec::new();
+        let mut compact_skills: Vec<CompactSkill> = Vec::new();
         let mut seen = HashSet::new();
         let mut skill_val = 0.0;
         let mut rec_power = 0.0;
+        let mut rec_hp_pct = 0.0;
+        let single_meta = [(sc_id, s.hint_levels, s.hint_freq)];
         for &sk_id in msc.event_skill_ids.iter().chain(msc.hint_skill_ids.iter()) {
             if !seen.insert(sk_id) {
                 continue;
@@ -639,16 +933,44 @@ impl<'a> SupportDeckOptimizer<'a> {
                 continue;
             }
             let is_evt = msc.event_skill_ids.contains(&sk_id);
+            let hit_w = if is_evt {
+                1.0
+            } else {
+                skill_hint_hit_prob(msc.hint_skill_ids.len(), s.hint_freq)
+            };
             let w = if is_evt {
                 if ev.is_gold_or_evolved { 0.018 } else { 0.008 }
             } else {
-                0.007
+                0.010 * hit_w
             };
             skill_val += ev.expected_tt_score * w * (ev.tt_per_100_sp / 300.0).clamp(0.75, 1.35);
             if ev.is_recovery {
-                rec_power += if ev.is_gold_or_evolved { 140.0 } else { 55.0 };
+                let hp = if ev.recovery_hp_pct > 0.0 {
+                    ev.recovery_hp_pct
+                } else if ev.is_gold_or_evolved {
+                    0.055
+                } else {
+                    0.015
+                };
+                rec_hp_pct += hp * ev.effective_proc_prob * hit_w;
+                rec_power += if ev.is_gold_or_evolved { 140.0 * hit_w } else { 55.0 * hit_w };
             }
-            compat_skills.push(ev);
+            let eff_sp_cost = expected_skill_sp_cost(self.master, &ev, is_evt, false, false, &single_meta);
+            let canon_group_id = canonical_skill_group_id(self.master, sk_id);
+            let rank_grade_value = precompute_skill_rank_grade(self.master, sk_id, ev.is_gold_or_evolved);
+            compact_skills.push(CompactSkill {
+                skill_id: sk_id,
+                canon_group_id,
+                is_native_unique: ev.is_native_unique,
+                is_concentration: ev.is_concentration,
+                is_recovery: ev.is_recovery,
+                base_trigger_pts: ev.base_trigger_pts,
+                effective_proc_prob: ev.effective_proc_prob,
+                race_perf_bonus: ev.race_perf_bonus,
+                recovery_hp_pct: ev.recovery_hp_pct,
+                rank_grade_value,
+                eff_sp_cost,
+            });
         }
 
         // Intrinsic first-principles card score (equal across types!)
@@ -692,6 +1014,8 @@ impl<'a> SupportDeckOptimizer<'a> {
             race_bonus: s.race_bonus as i32,
             skill_point_bonus: s.skill_point_bonus as i32,
             hint_levels: s.hint_levels as i32,
+            hint_freq: s.hint_freq as i32,
+            failure_protection: s.failure_protection as i32,
             init_friendship: s.initial_friendship as i32,
             init_stats_sum,
             energy_cost_red: s.energy_cost_red as i32,
@@ -714,8 +1038,9 @@ impl<'a> SupportDeckOptimizer<'a> {
             entry,
             sim,
             intrinsic_power,
-            compat_skills,
+            compact_skills,
             recovery_power: rec_power,
+            recovery_hp_pct: rec_hp_pct,
             is_scen_link,
         }
     }
@@ -989,38 +1314,132 @@ fn generate_diverse_seeds(
     seeds
 }
 
+fn deck_memo_key(cur: &[usize], borrow_key: usize) -> u64 {
+    let mut s = [0_u16; 5];
+    let n = cur.len().min(5);
+    for i in 0..n {
+        s[i] = cur[i].min(1023) as u16;
+    }
+    s[..n].sort_unstable();
+    let mut h = ((borrow_key as u64) & 0xFFF) << 50;
+    for i in 0..n {
+        h |= (s[i] as u64) << (i * 10);
+    }
+    h
+}
+
+fn make_compact_trainee_skill(master: &MasterData, ev: SkillEvaluation) -> CompactSkill {
+    let eff_sp_cost = expected_skill_sp_cost(master, &ev, false, true, false, &[]);
+    let canon_group_id = canonical_skill_group_id(master, ev.skill_id);
+    let rank_grade_value = if ev.is_native_unique {
+        0
+    } else {
+        precompute_skill_rank_grade(master, ev.skill_id, ev.is_gold_or_evolved)
+    };
+    CompactSkill {
+        skill_id: ev.skill_id,
+        canon_group_id,
+        is_native_unique: ev.is_native_unique,
+        is_concentration: ev.is_concentration,
+        is_recovery: ev.is_recovery,
+        base_trigger_pts: ev.base_trigger_pts,
+        effective_proc_prob: ev.effective_proc_prob,
+        race_perf_bonus: ev.race_perf_bonus,
+        recovery_hp_pct: ev.recovery_hp_pct,
+        rank_grade_value,
+        eff_sp_cost,
+    }
+}
+
 fn collect_trainee_compat_skills(
     master: &MasterData,
     trainee: Option<&MasterCard>,
     cat_index: usize,
     style_id: i32,
-) -> Vec<SkillEvaluation> {
+) -> Vec<CompactSkill> {
     let mut out = Vec::new();
     let Some(mc) = trainee else { return out };
     if mc.unique_skill_id > 0 {
         let ev = evaluate_skill_default(master, mc.unique_skill_id, cat_index, style_id);
-        out.push(ev);
+        out.push(make_compact_trainee_skill(master, ev));
     }
     for ev_sk in &mc.evolved_skills {
         let ev = evaluate_skill_default(master, ev_sk.skill_id, cat_index, style_id);
         if ev.is_compatible {
-            out.push(ev);
+            out.push(make_compact_trainee_skill(master, ev));
         }
     }
     for aw in &mc.awakening_skills {
         let ev = evaluate_skill_default(master, aw.skill_id, cat_index, style_id);
         if ev.is_compatible {
-            out.push(ev);
+            out.push(make_compact_trainee_skill(master, ev));
         }
     }
     out
 }
 
-fn default_sparks_for_cat(cat_index: usize) -> [f64; 5] {
-    if cat_index >= 2 {
-        [36.0, 96.0, 36.0, 0.0, 0.0]
+pub fn candidate_blue_spark_profiles(cat_index: usize) -> [(&'static str, [f64; 5]); 4] {
+    if cat_index == 2 || cat_index == 3 {
+        [
+            ("10★ Stamina / 4★ Power", [0.0, 120.0, 48.0, 0.0, 0.0]),
+            ("10★ Stamina / 4★ Speed", [48.0, 120.0, 0.0, 0.0, 0.0]),
+            ("8★ Power / 6★ Stamina", [0.0, 72.0, 96.0, 0.0, 0.0]),
+            ("8★ Stamina / 6★ Wit", [0.0, 96.0, 0.0, 0.0, 72.0]),
+        ]
     } else {
-        [48.0, 24.0, 96.0, 0.0, 0.0]
+        [
+            ("9★ Power / 5★ Speed", [60.0, 0.0, 108.0, 0.0, 0.0]),
+            ("8★ Stamina / 6★ Power", [0.0, 96.0, 72.0, 0.0, 0.0]),
+            ("8★ Speed / 6★ Stamina", [96.0, 72.0, 0.0, 0.0, 0.0]),
+            ("8★ Power / 6★ Wit", [0.0, 0.0, 96.0, 0.0, 72.0]),
+        ]
+    }
+}
+
+pub fn select_complementary_blue_sparks(cards: &[SimCard], cat_index: usize) -> [f64; 5] {
+    let mut cnt = [0_i32; 6];
+    for c in cards {
+        cnt[c.type_idx.min(5)] += 1;
+    }
+    let profiles = candidate_blue_spark_profiles(cat_index);
+    if cat_index == 2 || cat_index == 3 {
+        if cnt[1] >= 2 {
+            profiles[2].1 // 8* Pow / 6* Sta
+        } else if cnt[4] == 0 && (cnt[3] >= 1 || cnt[1] >= 1) {
+            profiles[3].1 // 8* Sta / 6* Wit
+        } else if cnt[0] <= 1 {
+            profiles[1].1 // 10* Sta / 4* Spd
+        } else {
+            profiles[0].1 // 10* Sta / 4* Pow
+        }
+    } else if cnt[3] >= 2 {
+        profiles[1].1 // 8* Sta / 6* Pow complements Guts decks
+    } else if cnt[0] <= 1 {
+        profiles[2].1 // 8* Spd / 6* Sta
+    } else if cnt[4] == 0 {
+        profiles[3].1 // 8* Pow / 6* Wit
+    } else {
+        profiles[0].1 // 9* Pow / 5* Spd
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn joint_blue_sparks_adapt_to_guts_vs_speed_decks() {
+        let mk = |type_idx: usize| SimCard {
+            type_idx,
+            ..Default::default()
+        };
+        let guts_deck = [mk(0), mk(3), mk(3), mk(3), mk(4), mk(5)];
+        let spd_deck = [mk(0), mk(0), mk(0), mk(4), mk(4), mk(5)];
+
+        let sp_guts = select_complementary_blue_sparks(&guts_deck, 1);
+        let sp_spd = select_complementary_blue_sparks(&spd_deck, 1);
+        assert!(sp_guts[1] > sp_spd[1], "Guts deck should pick Stamina sparks: {:?} vs {:?}", sp_guts, sp_spd);
+        assert!(sp_spd[2] >= 96.0, "Speed deck should prioritize Power sparks: {:?}", sp_spd);
     }
 }
 
