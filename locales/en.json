@@ -656,6 +656,11 @@
     "export_log.saved_ok": "Calibration log saved: {0}",
     "export_log.saved_err": "Failed to save calibration log: {0}",
     "export_log.copied_ok": "Calibration JSON copied to clipboard",
-    "export_log.no_data_warn": "No umadump data loaded — run a dump first."
+    "export_log.no_data_warn": "No umadump data loaded — run a dump first.",
+
+    "friends.empty_hint_title": "Following list not loaded — friend_data.json missing or empty",
+    "friends.empty_hint_body": "Umamusume does not load your Following list into memory on the Home screen. To export Following via umadump: 1) Open Menu → Friends → Following in-game; 2) Click Run Dump below (or keep Daemon mode active).",
+    "friends.refresh_hint": "Tip: to refresh Following on your next dump, open Menu → Friends → Following in-game before running umadump.",
+    "dump.friends_hint": "To include Following (friend_data.json), open Menu → Friends → Following in-game first — otherwise the game keeps it unloaded in memory."
   }
 }

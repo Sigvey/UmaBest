@@ -3801,7 +3801,41 @@ impl UmaBestApp {
             stat_card(&mut cols[4], &i18n::t("friends.kpi.outdated"), &s.outdated_count.to_string(), p.error_text, None);
         });
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
+        if self.core.account.following_friends.is_empty() {
+            let mut do_dump_from_friends = false;
+            egui::Frame::new()
+                .fill(p.accent_red_soft_bg)
+                .stroke(Stroke::new(1.0_f32, p.accent_red_soft_border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(i18n::t("friends.empty_hint_title")).strong().size(13.0).color(p.accent_red_text));
+                    ui.add_space(3.0);
+                    ui.add(egui::Label::new(RichText::new(i18n::t("friends.empty_hint_body")).size(12.0).color(p.text_primary)).wrap());
+                    ui.add_space(6.0);
+                    if btn_primary(ui, &i18n::t("app.btn.dump")).clicked() {
+                        do_dump_from_friends = true;
+                    }
+                });
+            if do_dump_from_friends {
+                self.active_tab = ActiveTab::Dump;
+                if self.core.dumper.get_status().exe_found {
+                    self.trigger_dump("once");
+                }
+            }
+        } else {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(i18n::t("friends.refresh_hint"))
+                        .size(11.5)
+                        .color(p.text_muted),
+                )
+                .wrap(),
+            );
+        }
+
+        ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
             for (code, fkey, cnt) in [
                 ("all", "friends.filter.all", s.total_following),
@@ -4176,6 +4210,15 @@ impl UmaBestApp {
                         RichText::new(i18n::t("dump.desc"))
                             .size(12.0)
                             .color(p.text_muted),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(i18n::t("dump.friends_hint"))
+                            .size(11.5)
+                            .color(p.accent_green_text),
                     )
                     .wrap(),
                 );

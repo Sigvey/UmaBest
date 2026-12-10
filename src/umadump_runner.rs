@@ -176,9 +176,14 @@ impl UmadumpRunner {
             thread::spawn(move || {
                 let reader = BufReader::new(stdout);
                 for line in reader.lines().map_while(Result::ok) {
-                    let trigger = line.to_lowercase().contains("exported")
-                        || line.to_lowercase().contains("saved")
-                        || line.to_lowercase().contains("trained_chara_data");
+                    let lower = line.to_lowercase();
+                    let trigger = lower.contains("wrote json")
+                        || lower.contains("exported")
+                        || lower.contains("saved")
+                        || lower.contains("friend_data")
+                        || lower.contains("trained_chara_data")
+                        || lower.contains("support_card_data")
+                        || lower.contains("card_data");
                     let mut guard = arc.lock().unwrap();
                     append_log_locked(&mut guard.logs, &line);
                     if trigger {
